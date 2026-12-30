@@ -1,0 +1,21 @@
+id = "beta173"
+name = "Beta 1.7.3 World Generation"
+version = "0.11.2"
+api_version = "1.46"
+capabilities = ["providers"]
+
+[worldgen]
+continues = ">=0.9.0, <0.11.2"
+
+[directory]
+summary = "Bring Beta 1.7.3 world generation to Calcite. Explore the Overworld and the Nether with the same numeric seed, from the Far Lands to the lava seas. No client mod required."
+category = "world"
+tags = ["worldgen", "beta", "overworld", "nether", "far-lands"]
+description_file = "assets/description.md"
+notes = "Speeds up Nether terrain, lava flows and glowstone placement. Workers share terrain across neighboring tiles. Existing 0.11.x worlds can continue."
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+players = "no_client_install"

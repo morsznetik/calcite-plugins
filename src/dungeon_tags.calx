@@ -1,0 +1,57 @@
+module dungeon_tags
+
+import region.{Entity}
+import std.bytes.{put_u16_be, put_u32_be}
+
+// These NBT names and identifiers are all ASCII.
+fn text(out: mut List<u8>, value: String) {
+    put_u16_be(mut out, u16.wrap(value.len()))
+    out.extend(value.to_bytes())
+}
+
+fn identifier(out: mut List<u8>, name: String) {
+    out.push(8)
+    text(mut out, "id")
+    text(mut out, "minecraft:{name}")
+}
+
+pub fn tag(e: Entity) -> List<u8> {
+    var out: List<u8> = [10]
+    if e.mob >= 0 {
+        identifier(mut out, "mob_spawner")
+        out.push(10)
+        text(mut out, "SpawnData")
+        out.push(10)
+        text(mut out, "entity")
+        let mob = if e.mob == 0 { "skeleton" } else if e.mob == 3 { "spider" } else { "zombie" }
+        identifier(mut out, mob)
+        out.push(0)
+        out.push(0)
+        out.push(2)
+        text(mut out, "Delay")
+        put_u16_be(mut out, 20)
+    } else {
+        identifier(mut out, "chest")
+        let names = ["saddle", "iron_ingot", "bread", "wheat", "gunpowder", "string", "bucket", "golden_apple", "redstone", "music_disc_13", "cocoa_beans", "music_disc_cat"]
+        out.push(9)
+        text(mut out, "Items")
+        out.push(10)
+        var used = 0u32
+        for (_, count) in e.slots { if count > 0 { used += 1 } }
+        put_u32_be(mut out, used)
+        for i in 0usize..27usize {
+            let (item, count) = e.slots[i]
+            if count == 0 { continue }
+            out.push(1)
+            text(mut out, "Slot")
+            out.push(u8.wrap(i))
+            identifier(mut out, names[usize.wrap(item)])
+            out.push(3)
+            text(mut out, "count")
+            put_u32_be(mut out, u32.wrap(count))
+            out.push(0)
+        }
+    }
+    out.push(0)
+    return out
+}

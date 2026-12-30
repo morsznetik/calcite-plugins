@@ -1,0 +1,17 @@
+import std.env.{args}
+import std.fs.{write}
+import std.bytes.{put_u16_be}
+import population.{populated}
+import dungeon_tags.{tag}
+
+pub fn main() {
+    let a = args()
+    let chunk = populated(i64.parse(a[0])!, i32.parse(a[1])!, i32.parse(a[2])!)
+    var data = List<u8>()
+    for e in chunk.entities {
+        put_u16_be(mut data, u16.wrap(((e.x & 15) * 16 + (e.z & 15)) * 128 + e.y))
+        data.extend(tag(e))
+    }
+    if let ok = write(a[3], data) { return }
+    panic("could not write dungeon tags")
+}

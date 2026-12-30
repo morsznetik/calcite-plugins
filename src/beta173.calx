@@ -1,0 +1,229 @@
+import region.{Chunk}
+import calcite.abi
+import calcite.complete_chunk.{biome_plane}
+import calcite.{FEATURE_COMPLETE_WORLDGEN, WORLDGEN_STAGE_COMPLETE, WORLDGEN_STAGE_TERRAIN}
+import calcite.{CALL_KIND_PROVIDER, CHUNK_SECTION_SIZE, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN, STAGE_INFO_SIZE, STATUS_BAD_ARGUMENT, STATUS_OK, StageInfo, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import calcite.{BlockPos, REGISTRY_BIOME}
+import population.{default_plan, planned}
+import terrain.{Climate, climate_chunk}
+import trees.{Biome, biome}
+import dungeon_tags.{tag}
+import nether_features.{generated}
+import calcite.{REGISTRY_DIMENSION_TYPE}
+
+extern "C" {
+    fn beta_pack_section(dst: *u8, blocks: *const u8, palette: *const u32)
+    fn beta_pack_section_nonair(dst: *u8, blocks: *const u8, palette: *const u32) -> i32
+    fn beta_fill_section_tail(dst: *u8, biomes: *const u32)
+    fn beta_palette_get(palette: *u32, biomes: *u32) -> i32
+    fn beta_palette_set(palette: *const u32, biomes: *const u32)
+    fn beta_nether_ids_get(dim: *u64, wastes: *u32) -> i32
+    fn beta_nether_ids_set(dim: u64, wastes: u32)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var version = 0u32
+    let checked = abi.abi_version(ctx, mut version)
+    if checked != STATUS_OK { return checked }
+    var kept = List<u8>()
+    let offered = abi.worldgen_config_offer(ctx, "minecraft:overworld", default_plan(), mut kept)
+    if offered < 0 { return offered }
+    // Complete generation is exclusive and is only advertised by fresh-world tools.
+    var complete = false
+    if version >= 0x10069u32 {
+        let available = abi.has_feature(ctx, FEATURE_COMPLETE_WORLDGEN)
+        if available < 0 { return available }
+        complete = available == 1
+    }
+    let status = register(ctx, "minecraft:overworld", complete)
+    if status != STATUS_OK { return status }
+    return register(ctx, "minecraft:the_nether", complete)
+}
+
+fn register(ctx: u64, dimension: String, complete: bool) -> i32 {
+    var claim = 0u64
+    if complete {
+        return abi.worldgen_claim(ctx, dimension, PROVIDER_MODE_REPLACE, 0, 1u32 << WORLDGEN_STAGE_COMPLETE, mut claim)
+    }
+    let status = abi.provider_claim(ctx, PROVIDER_WORLDGEN, dimension, PROVIDER_MODE_REPLACE, 0, mut claim)
+    if status != STATUS_OK { return status }
+    let stages = (1u32 << WORLDGEN_STAGE_STRUCTURE_STARTS) | (1u32 << WORLDGEN_STAGE_SURFACE_AND_CARVERS) | (1u32 << WORLDGEN_STAGE_FEATURES)
+    return abi.worldgen_claim(ctx, dimension, PROVIDER_MODE_REPLACE, 0, stages, mut claim)
+}
+
+fn resolve_palettes(ctx: u64, palette: mut [u32; 256], biome_ids: mut [u32; 10]) -> i32 {
+    if unsafe { beta_palette_get(palette.as_mut_ptr(), biome_ids.as_mut_ptr()) } != 0 {
+        return STATUS_OK
+    }
+    for (id, name) in [
+        (0, "air"), (1, "stone"), (2, "grass_block"), (3, "dirt"), (4, "cobblestone"), (7, "bedrock"),
+        (9, "water"), (10, "lava"), (11, "lava"), (12, "sand"), (13, "gravel"), (14, "gold_ore"),
+        (15, "iron_ore"), (16, "coal_ore"), (17, "oak_log"), (18, "oak_leaves"), (21, "lapis_ore"),
+        (24, "sandstone"), (31, "short_grass"), (32, "dead_bush"), (37, "dandelion"), (38, "poppy"),
+        (39, "brown_mushroom"), (40, "red_mushroom"), (48, "mossy_cobblestone"), (49, "obsidian"),
+        (52, "spawner"), (54, "chest"), (56, "diamond_ore"), (73, "redstone_ore"), (78, "snow"),
+        (79, "ice"), (81, "cactus"), (82, "clay"), (83, "sugar_cane"), (86, "pumpkin"),
+        (51, "fire"), (87, "netherrack"), (88, "soul_sand"), (89, "glowstone"),
+        (200, "spruce_log"), (201, "spruce_leaves"), (202, "birch_log"), (203, "birch_leaves"), (204, "fern")
+    ] {
+        var state = 0u32
+        let status = abi.block_state_resolve(ctx, "minecraft:{name}", mut state)
+        if status != STATUS_OK { return status }
+        palette[usize.wrap(id)] = state
+    }
+    for i in 205usize..209usize { palette[i] = palette[86] }
+    for (base, fluid) in [(210, "water"), (226, "lava")] {
+        palette[usize.wrap(base - 50)] = palette[if base == 210 { 9usize } else { 11usize }]
+        for level in 1..16 {
+            var state = 0u32
+            let status = abi.block_state_resolve(ctx, "minecraft:{fluid}[level={level}]", mut state)
+            if status != STATUS_OK { return status }
+            palette[usize.wrap(base + level)] = state
+            palette[usize.wrap(base - 50 + level)] = state
+        }
+    }
+    let biome_names = [
+        "jungle", "birch_forest", "forest", "snowy_taiga", "desert",
+        "plains", "snowy_plains", "swamp", "savanna", "windswept_savanna"
+    ]
+    for i in 0usize..10usize {
+        var handle = 0u64
+        let status = abi.id_resolve(ctx, REGISTRY_BIOME, "minecraft:{biome_names[i]}", mut handle)
+        if status != STATUS_OK { return status }
+        biome_ids[i] = u32.wrap(handle)
+    }
+    unsafe { beta_palette_set(palette.as_ptr(), biome_ids.as_ptr()) }
+    return STATUS_OK
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return STATUS_BAD_ARGUMENT }
+    var input = List<u8>()
+    if abi.worldgen_stage(ctx, mut input) != i32.wrap(STAGE_INFO_SIZE) { return STATUS_BAD_ARGUMENT }
+    let stage = StageInfo.read(input, 0)
+    if stage.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
+        // Unnamed NBT list of zero compounds.
+        return abi.invocation_output(ctx, [9u8, 10, 0, 0, 0, 0])
+    }
+    let complete = stage.stage == WORLDGEN_STAGE_COMPLETE
+    if stage.stage == WORLDGEN_STAGE_TERRAIN {
+        // Staged replacements retain vanilla sub-quart boundaries for unchanged
+        // biome IDs. Start with air and a biome outside the Beta mapping so every
+        // final column is an explicit edit, including coincident vanilla IDs.
+        var ocean = 0u64
+        let status = abi.id_resolve(ctx, REGISTRY_BIOME, "minecraft:ocean", mut ocean)
+        if status != STATUS_OK { return status }
+        let empty = section_buffer([u32.wrap(ocean); 16])
+        for sy in (stage.min_y >> 4)..((stage.min_y + stage.height) >> 4) {
+            let wrote = abi.worldgen_section_write(ctx, sy, empty)
+            if wrote != STATUS_OK { return wrote }
+        }
+        return STATUS_OK
+    }
+    if not complete and stage.stage != WORLDGEN_STAGE_SURFACE_AND_CARVERS { return STATUS_OK }
+    var seed = 0i64
+    let seeded = abi.worldgen_raw_seed(ctx, mut seed)
+    if seeded != STATUS_OK { return seeded }
+
+    var palette: [u32; 256] = [0u32; 256]
+    var biome_ids: [u32; 10] = [0u32; 10]
+    let resolved = resolve_palettes(ctx, mut palette, mut biome_ids)
+    if resolved != STATUS_OK { return resolved }
+
+    var nether_cell: [u64; 1] = [0u64]
+    var wastes_cell: [u32; 1] = [0u32]
+    if unsafe { beta_nether_ids_get(nether_cell.as_mut_ptr(), wastes_cell.as_mut_ptr()) } == 0 {
+        var nether = 0u64
+        let found = abi.id_resolve(ctx, REGISTRY_DIMENSION_TYPE, "minecraft:the_nether", mut nether)
+        if found != STATUS_OK { return found }
+        var wastes = 0u64
+        let status = abi.id_resolve(ctx, REGISTRY_BIOME, "minecraft:nether_wastes", mut wastes)
+        if status != STATUS_OK { return status }
+        nether_cell[0] = nether
+        wastes_cell[0] = u32.wrap(wastes)
+        unsafe { beta_nether_ids_set(nether, u32.wrap(wastes)) }
+    }
+    if stage.dimension == nether_cell[0] {
+        return submit(ctx, stage, generated(seed, stage.chunk_x, stage.chunk_z), [wastes_cell[0]; 16], palette)
+    }
+    var weather: [f64; 512] = [0.0; 512]
+    climate_chunk(seed, stage.chunk_x, stage.chunk_z, mut weather)
+    var biomes: [u32; 16] = [0u32; 16]
+    for i in 0..16 {
+        let idx = usize.wrap((i % 4 * 4 + 2) * 16 + i / 4 * 4 + 2)
+        let b = biome(Climate { heat: weather[idx], rain: weather[256 + idx] })
+        let k = match b {
+            Biome.Rainforest => 0usize,
+            Biome.Seasonal => 1usize,
+            Biome.Forest => 2usize,
+            Biome.Taiga => 3usize,
+            Biome.Desert => 4usize,
+            Biome.Plains => 5usize,
+            Biome.Tundra => 6usize,
+            Biome.Swamp => 7usize,
+            Biome.Savanna => 8usize,
+            Biome.Shrubland => 9usize,
+        }
+        biomes[usize.wrap(i)] = biome_ids[k]
+    }
+
+    var config = List<u8>()
+    let size = abi.worldgen_config(ctx, mut config)
+    if size < 0 { return size }
+    let result = match planned(seed, stage.chunk_x, stage.chunk_z, config) {
+        ok(chunk) => chunk,
+        err(e) => return e.code,
+    }
+    return submit(ctx, stage, result, biomes, palette)
+}
+
+fn submit(ctx: u64, stage: StageInfo, result: own Chunk, biomes: [u32; 16], palette: [u32; 256]) -> i32 {
+    let complete = stage.stage == WORLDGEN_STAGE_COMPLETE
+    let blocks = result.blocks
+
+    if not complete {
+        // Complete providers send this plane once for omitted air sections.
+        var empty = section_buffer(biomes)
+        for sy in (stage.min_y >> 4)..((stage.min_y + stage.height) >> 4) {
+            if sy >= 0 and sy < 8 { continue }
+            let wrote = abi.worldgen_section_write(ctx, sy, empty)
+            if wrote != STATUS_OK { return wrote }
+        }
+        for sy in 0..8 {
+            let y_base = usize.wrap(sy * 16)
+            unsafe { beta_pack_section(empty.as_mut_ptr(), blocks.as_ptr().add(y_base), palette.as_ptr()) }
+            let wrote = abi.worldgen_section_write(ctx, sy, empty)
+            if wrote != STATUS_OK { return wrote }
+        }
+    } else {
+        // Skip zero-initializing 16384 block bytes and omit all-air sections (biome_plane fills them).
+        var section = List<u8>()
+        section.reserve(CHUNK_SECTION_SIZE)
+        unsafe {
+            section.set_len(CHUNK_SECTION_SIZE)
+            beta_fill_section_tail(section.as_mut_ptr(), biomes.as_ptr())
+        }
+        for sy in 0..8 {
+            let y_base = usize.wrap(sy * 16)
+            if unsafe { beta_pack_section_nonair(section.as_mut_ptr(), blocks.as_ptr().add(y_base), palette.as_ptr()) } != 0 {
+                let wrote = abi.worldgen_section_write(ctx, sy, section)
+                if wrote != STATUS_OK { return wrote }
+            }
+        }
+    }
+    for entity in result.entities {
+        let pos = BlockPos { x: entity.x, y: entity.y, z: entity.z }
+        let status = abi.worldgen_add_block_entity(ctx, pos.encode(), tag(entity))
+        if status != STATUS_OK { return status }
+    }
+    if complete { return abi.invocation_output(ctx, biome_plane(biomes)) }
+    return STATUS_OK
+}
+
+fn section_buffer(biomes: [u32; 16]) -> List<u8> {
+    var section: List<u8> = [0u8; CHUNK_SECTION_SIZE]
+    unsafe { beta_fill_section_tail(section.as_mut_ptr(), biomes.as_ptr()) }
+    return section
+}

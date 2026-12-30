@@ -1,0 +1,304 @@
+module population
+
+import layout.{GRID_X, GRID_Z, WIDTH}
+import calcite.{AbiError, STATUS_BAD_LAYOUT}
+import calcite.population.{Window, Populator, population_config, window as decode}
+import noise.{Random}
+import region.{Chunk, FLAGS, Region}
+import terrain.{Climate, Generator, climate_chunk}
+import trees.{Biome, biome, trees}
+import underground.{underground, vein_profiles, VeinProfiles}
+import fluids.{flow, update}
+
+fn patch_reeds(w: mut Region, r: mut Random, x: i32, z: i32) {
+    let cx = x + 8 + r.below(16)
+    let cy = r.below(128)
+    let cz = z + 8 + r.below(16)
+    for _ in 0..20 {
+        let a = cx + r.below(4) - r.below(4)
+        let c = cz + r.below(4) - r.below(4)
+        if w.get(a, cy, c) != 0u8 { continue }
+        let wet = ((FLAGS[usize(w.get(a - 1, cy - 1, c))] | FLAGS[usize(w.get(a + 1, cy - 1, c))] | FLAGS[usize(w.get(a, cy - 1, c - 1))] | FLAGS[usize(w.get(a, cy - 1, c + 1))]) & 8u8) != 0u8
+        if not wet { continue }
+        let bound = 1 + r.below(3)
+        let h = r.below(bound) + 2
+        for j in cy..cy + h {
+            let support = w.get(a, j - 1, c)
+            if support != 83u8 {
+                if support != 2u8 and support != 3u8 { continue }
+                let near = ((FLAGS[usize(w.get(a - 1, j - 1, c))] | FLAGS[usize(w.get(a + 1, j - 1, c))] | FLAGS[usize(w.get(a, j - 1, c - 1))] | FLAGS[usize(w.get(a, j - 1, c + 1))]) & 8u8) != 0u8
+                if not near { continue }
+            }
+            w.put(a, j, c, 83u8)
+        }
+    }
+}
+
+fn patch_cactus(w: mut Region, r: mut Random, x: i32, z: i32) {
+    let cx = x + 8 + r.below(16)
+    let cy = r.below(128)
+    let cz = z + 8 + r.below(16)
+    for _ in 0..10 {
+        let a = cx + r.below(8) - r.below(8)
+        let b = cy + r.below(4) - r.below(4)
+        let c = cz + r.below(8) - r.below(8)
+        if w.get(a, b, c) != 0u8 { continue }
+        let bound = 1 + r.below(3)
+        let h = r.below(bound) + 1
+        for j in b..b + h {
+            let support = w.get(a, j - 1, c)
+            if support != 12u8 and support != 81u8 { continue }
+            if ((FLAGS[usize(w.get(a - 1, j, c))] | FLAGS[usize(w.get(a + 1, j, c))] | FLAGS[usize(w.get(a, j, c - 1))] | FLAGS[usize(w.get(a, j, c + 1))]) & 1u8) != 0u8 { continue }
+            w.put(a, j, c, 81u8)
+        }
+    }
+}
+
+fn patch_pumpkin(w: mut Region, r: mut Random, x: i32, z: i32) {
+    let cx = x + 8 + r.below(16)
+    let cy = r.below(128)
+    let cz = z + 8 + r.below(16)
+    for _ in 0..64 {
+        let a = cx + r.below(8) - r.below(8)
+        let b = cy + r.below(4) - r.below(4)
+        let c = cz + r.below(8) - r.below(8)
+        if w.get(a, b, c) != 0u8 { continue }
+        if w.get(a, b - 1, c) == 2u8 {
+            w.put(a, b, c, u8.wrap(205 + r.below(4)))
+        }
+    }
+}
+
+fn patch_mushroom(w: mut Region, r: mut Random, x: i32, z: i32, id: u8) {
+    let cx = x + 8 + r.below(16)
+    let cy = r.below(128)
+    let cz = z + 8 + r.below(16)
+    for _ in 0..64 {
+        let a = cx + r.below(8) - r.below(8)
+        let b = cy + r.below(4) - r.below(4)
+        let c = cz + r.below(8) - r.below(8)
+        if w.get(a, b, c) != 0u8 { continue }
+        let below = w.get(a, b - 1, c)
+        if (FLAGS[usize(below)] & 1u8) != 0u8 and below != 79u8 and w.sky(a, b, c) < 13 {
+            w.put(a, b, c, id)
+        }
+    }
+}
+
+fn patch_dead_bush(w: mut Region, r: mut Random, x: i32, z: i32) {
+    let cx = x + 8 + r.below(16)
+    var cy = r.below(128)
+    let cz = z + 8 + r.below(16)
+    while cy > 0 {
+        let at = w.get(cx, cy, cz)
+        if at != 0u8 and (FLAGS[usize(at)] & 2u8) == 0u8 { break }
+        cy -= 1
+    }
+    for _ in 0..4 {
+        let a = cx + r.below(8) - r.below(8)
+        let b = cy + r.below(4) - r.below(4)
+        let c = cz + r.below(8) - r.below(8)
+        if w.get(a, b, c) != 0u8 { continue }
+        if w.get(a, b - 1, c) == 12u8 and w.sky(a, b, c) >= 8 {
+            w.put(a, b, c, 32u8)
+        }
+    }
+}
+
+fn patch_ground(w: mut Region, r: mut Random, x: i32, z: i32, id: u8, tries: i32, drop_sky: bool) {
+    let cx = x + 8 + r.below(16)
+    var cy = r.below(128)
+    let cz = z + 8 + r.below(16)
+    if drop_sky {
+        while cy > 0 {
+            let at = w.get(cx, cy, cz)
+            if at != 0u8 and (FLAGS[usize(at)] & 2u8) == 0u8 { break }
+            cy -= 1
+        }
+    }
+    for _ in 0..tries {
+        let a = cx + r.below(8) - r.below(8)
+        let b = cy + r.below(4) - r.below(4)
+        let c = cz + r.below(8) - r.below(8)
+        if w.get(a, b, c) != 0u8 { continue }
+        let below = w.get(a, b - 1, c)
+        if (below == 2u8 or below == 3u8) and w.sky(a, b, c) >= 8 {
+            w.put(a, b, c, id)
+        }
+    }
+}
+
+fn plants(w: mut Region, r: mut Random, x: i32, z: i32, kind: Biome) {
+    var flowers = 0
+    var grasses = 0
+    if kind == Biome.Forest or kind == Biome.Taiga { flowers = 2 }
+    if kind == Biome.Seasonal { flowers = 4 }
+    if kind == Biome.Plains { flowers = 3 }
+    if kind == Biome.Forest or kind == Biome.Seasonal { grasses = 2 }
+    if kind == Biome.Rainforest or kind == Biome.Plains { grasses = 10 }
+    if kind == Biome.Taiga { grasses = 1 }
+    for _ in 0..flowers { patch_ground(mut w, mut r, x, z, 37u8, 64, false) }
+    for _ in 0..grasses {
+        let fern = kind == Biome.Rainforest and r.below(3) != 0
+        patch_ground(mut w, mut r, x, z, if fern { 204u8 } else { 31u8 }, 128, true)
+    }
+    if kind == Biome.Desert {
+        for _ in 0..2 { patch_dead_bush(mut w, mut r, x, z) }
+    }
+    if r.below(2) == 0 { patch_ground(mut w, mut r, x, z, 38u8, 64, false) }
+    if r.below(4) == 0 { patch_mushroom(mut w, mut r, x, z, 39u8) }
+    if r.below(8) == 0 { patch_mushroom(mut w, mut r, x, z, 40u8) }
+    for _ in 0..10 { patch_reeds(mut w, mut r, x, z) }
+    if r.below(32) == 0 { patch_pumpkin(mut w, mut r, x, z) }
+    if kind == Biome.Desert {
+        for _ in 0..10 { patch_cactus(mut w, mut r, x, z) }
+    }
+}
+
+fn springs(w: mut Region, r: mut Random, x: i32, z: i32) {
+    for i in 0..70 {
+        let a = x + 8 + r.below(16)
+        var bound = if i < 50 { 120 } else { r.below(112) + 8 }
+        bound = r.below(bound) + 8
+        let b = r.below(bound)
+        let c = z + 8 + r.below(16)
+        if w.get(a, b + 1, c) != 1 or w.get(a, b - 1, c) != 1 or w.get(a, b, c) > 1 { continue }
+        var stone = 0
+        var air = 0
+        for adj in w.adjacent(a, b, c) {
+            if adj == 1 { stone += 1 }
+            if adj == 0 { air += 1 }
+        }
+        if stone == 3 and air == 1 {
+            flow(mut w, a, b, c, if i < 50 { 9u8 } else { 11u8 })
+        }
+    }
+}
+
+pub fn plan(x: i32, z: i32, width: i32) -> List<u8> {
+    var origins = List<(i32, i32)>()
+    for dx in -1..width {
+        for dz in -1..width { origins.push((dx, dz)) }
+    }
+    return population_config(x, z, width, width, origins)!
+}
+
+pub fn default_plan() -> List<u8> { return plan(GRID_X, GRID_Z, WIDTH) }
+
+pub fn populated(seed: i64, cx: i32, cz: i32) -> Chunk {
+    return window(seed, cx, cz, cx - 1, cz - 1, 3)
+}
+
+pub fn shared(seed: i64, cx: i32, cz: i32) -> Chunk {
+    return planned(seed, cx, cz, default_plan())!
+}
+
+// Decode the exact bytes used for cache identity. Only base terrain is
+// independent of the order, so workers may still cooperate on that step.
+pub fn planned(seed: i64, cx: i32, cz: i32, config: List<u8>) -> Chunk ! AbiError {
+    let win = try decode(config, cx, cz)
+    let side = win.width + 2
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if win.depth != win.width or side > 14 { fail bad }
+    // Beta writes toward positive X and Z. Require the complete negative
+    // ring and interior exactly once, in any order. SDK checks uniqueness.
+    if config.len() != 11 + 2 * usize.wrap((side - 1) * (side - 1)) { fail bad }
+    for k in 11usize..config.len() {
+        if i32(config[k]) > win.width { fail bad }
+    }
+    if let hit = Region.cached_result(seed, cx, cz, config) { return hit }
+    let token = Region.begin(seed, win.x, win.z, side)
+    if token < 0 {
+        Region.help_and_wait(-token - 1, seed, win.x, win.z, side)
+        if let hit = Region.cached_result(seed, cx, cz, config) { return hit }
+    }
+    let owner = if token > 0 { token - 1 } else { -1 }
+    var pass = win.run(fresh(seed, cx, cz, win, owner))!
+    pass.w.publish(config)
+    if owner >= 0 { Region.finish(owner) }
+    return pass.w.center()
+}
+
+// Explicit reference windows never publish to the production cache.
+pub fn window(seed: i64, cx: i32, cz: i32, x: i32, z: i32, side: i32) -> Chunk {
+    if side < 3 or side > 14 or cx <= x or cz <= z or cx >= x + side - 1 or cz >= z + side - 1 { panic("invalid reference window") }
+    let win = decode(plan(x + 1, z + 1, side - 2), cx, cz)!
+    let pass = win.run(fresh(seed, cx, cz, win, -1))!
+    return pass.w.center()
+}
+
+struct Pass {
+    w: Region
+    generator: Generator
+    sx: i64
+    sz: i64
+    profiles: VeinProfiles
+    heats: List<f64>
+    corner_rain: [f64; 196]
+}
+
+fn fresh(seed: i64, cx: i32, cz: i32, win: Window, flight_slot: i32) -> Pass {
+    let start_x = win.x - 1
+    let start_z = win.z - 1
+    let side = win.width + 2
+    let generator = Generator.new(seed)
+    let w = Region.new(generator, seed, cx, cz, start_x, start_z, side, flight_slot)
+    var world = Random.new(seed)
+    let sx = world.long() / 2 * 2 + 1
+    let sz = world.long() / 2 * 2 + 1
+    let profiles = vein_profiles()
+
+    // Keep all origins on one mutable terrain buffer and one tick stream.
+    var heats: List<f64> = [0.0; usize.wrap(side * side * 256)]
+    var corner_rain: [f64; 196] = [0.0; 196]
+    var tile: [f64; 512] = [0.0; 512]
+    for dx in 0..side {
+        for dz in 0..side {
+            climate_chunk(seed, start_x + dx, start_z + dz, mut tile)
+            let slot = usize.wrap(dx * side + dz)
+            for k in 0usize..256usize { heats[slot * 256 + k] = tile[k] }
+            corner_rain[slot] = tile[256]
+        }
+    }
+    return Pass { w: w, generator: generator, sx: sx, sz: sz, profiles: profiles, heats: heats, corner_rain: corner_rain }
+}
+
+impl Populator for Pass {
+    fn populate(mut self, x: i32, z: i32) ! AbiError {
+        self.origin(x, z)
+    }
+}
+
+impl Pass {
+    fn origin(mut self, i: i32, j: i32) {
+        let side = self.w.side
+        let di = i - self.w.x0 - 1
+        let dj = j - self.w.z0 - 1
+        let seed = self.generator.seed
+        var r = Random.new((i64(i) * self.sx + i64(j) * self.sz) ^ seed)
+        let x = i * 16
+        let z = j * 16
+        let t00 = usize.wrap((di * side + dj) * 256)
+        let t01 = usize.wrap((di * side + dj + 1) * 256)
+        let t10 = usize.wrap(((di + 1) * side + dj) * 256)
+        let t11 = usize.wrap(((di + 1) * side + dj + 1) * 256)
+        let kind = biome(Climate { heat: self.heats[t11], rain: self.corner_rain[t11 / 256] })
+        underground(mut self.w, mut r, x, z, self.profiles)
+        trees(mut self.w, mut r, x, z, kind, self.generator.xyz, self.generator.perm)
+        plants(mut self.w, mut r, x, z, kind)
+        springs(mut self.w, mut r, x, z)
+        for a in 0..16 {
+            let px = x + 8 + a
+            let row_a = if a < 8 { usize.wrap((a + 8) * 16) } else { usize.wrap((a - 8) * 16) }
+            let left_tile = if a < 8 { t00 } else { t10 }
+            let right_tile = if a < 8 { t01 } else { t11 }
+            for c in 0..16 {
+                let heat = if c < 8 { self.heats[left_tile + row_a + usize.wrap(c + 8)] } else { self.heats[right_tile + row_a + usize.wrap(c - 8)] }
+                if heat >= 0.8 { continue }
+                let pz = z + 8 + c
+                let h = self.w.snow_y(px, pz, heat)
+                if h >= 0 { update(mut self.w, px, h, pz, 78) }
+            }
+        }
+    }
+}

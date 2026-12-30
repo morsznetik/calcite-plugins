@@ -1,0 +1,217 @@
+module trees
+
+import noise.{Random, perlin_3d_forest}
+import region.{Region, leaves, solid}
+import std.java.math.{cos, sin}
+import terrain.{Climate}
+
+pub enum Biome {
+    Rainforest
+    Seasonal
+    Forest
+    Taiga
+    Desert
+    Plains
+    Tundra
+    Swamp
+    Savanna
+    Shrubland
+}
+
+pub fn biome(c: Climate) -> Biome {
+    let t = f32.nearest(i32.saturate(c.heat * 63.0)) / 63.0f32
+    let h = f32.nearest(i32.saturate(c.rain * 63.0)) / 63.0f32 * t
+    if t < 0.1f32 { return Biome.Tundra }
+    if h < 0.2f32 {
+        if t < 0.5f32 { return Biome.Tundra }
+        if t >= 0.95f32 { return Biome.Desert }
+        return Biome.Savanna
+    }
+    if h > 0.5f32 and t < 0.7f32 { return Biome.Swamp }
+    if t < 0.5f32 { return Biome.Taiga }
+    if t < 0.97f32 {
+        if h < 0.35f32 { return Biome.Shrubland }
+        return Biome.Forest
+    }
+    if h < 0.45f32 { return Biome.Plains }
+    if h < 0.9f32 { return Biome.Seasonal }
+    return Biome.Rainforest
+}
+
+fn clear(w: Region, x: i32, y: i32, z: i32, radius: i32) -> bool {
+    for a in x - radius..x + radius + 1 {
+        for c in z - radius..z + radius + 1 {
+            let id = w.get(a, y, c)
+            if id != 0 and not leaves(id) { return false }
+        }
+    }
+    return true
+}
+
+fn trunk(w: mut Region, x: i32, y: i32, z: i32, h: i32, id: u8) {
+    for b in y..y + h {
+        let old = w.get(x, b, z)
+        if old == 0 or leaves(old) { w.put(x, b, z, id) }
+    }
+}
+
+fn small(w: mut Region, r: mut Random, x: i32, y: i32, z: i32, birch: bool) {
+    let h = r.below(3) + (if birch { 5 } else { 4 })
+    if y < 1 or y + h + 1 >= 128 { return }
+    for i in 0..h + 2 {
+        let radius = if i == 0 { 0 } else if i >= h - 1 { 2 } else { 1 }
+        if not clear(w, x, y + i, z, radius) { return }
+    }
+    let soil = w.get(x, y - 1, z)
+    if soil != 2 and soil != 3 { return }
+    w.put(x, y - 1, z, 3)
+    for i in -3..1 {
+        let radius = 1 - i / 2
+        for a in -radius..radius + 1 {
+            for c in -radius..radius + 1 {
+                if a.abs() == radius and c.abs() == radius and (r.below(2) == 0 or i == 0) { continue }
+                let old = w.get(x + a, y + h + i, z + c)
+                if not solid(old) { w.put(x + a, y + h + i, z + c, if birch { 203u8 } else { 18u8 }) }
+            }
+        }
+    }
+    trunk(mut w, x, y, z, h, if birch { 202u8 } else { 17u8 })
+}
+
+fn spruce(w: mut Region, r: mut Random, x: i32, y: i32, z: i32) {
+    let pine = r.below(3) == 0
+    let h = if pine { r.below(5) + 7 } else { r.below(4) + 6 }
+    let bare = if pine { h - r.below(2) - 3 } else { 1 + r.below(2) }
+    let limit = if pine { 1 + r.below(h - bare + 1) } else { 2 + r.below(2) }
+    if y < 1 or y + h + 1 >= 128 { return }
+    for i in 0..h + 2 {
+        if not clear(w, x, y + i, z, if i < bare { 0 } else { limit }) { return }
+    }
+    let soil = w.get(x, y - 1, z)
+    if soil != 2 and soil != 3 { return }
+    w.put(x, y - 1, z, 3)
+    var radius = if pine { 0 } else { r.below(2) }
+    var reset = 0
+    var cap = 1
+    for i in 0..h - bare + 1 {
+        for a in -radius..radius + 1 {
+            for c in -radius..radius + 1 {
+                if radius > 0 and a.abs() == radius and c.abs() == radius { continue }
+                let old = w.get(x + a, y + h - i, z + c)
+                if not solid(old) { w.put(x + a, y + h - i, z + c, 201) }
+            }
+        }
+        if pine {
+            if radius >= 1 and h - i == bare + 1 { radius -= 1 }
+            else if radius < limit { radius += 1 }
+        } else if radius >= cap {
+            radius = reset
+            reset = 1
+            cap = (cap + 1).min(limit)
+        } else { radius += 1 }
+    }
+    let trim = if pine { 1 } else { r.below(3) }
+    trunk(mut w, x, y, z, h - trim, 200)
+}
+
+// A branch is checked against the original canopy before any logs are placed.
+struct Branch {
+    x: i32
+    y: i32
+    z: i32
+    base: i32
+}
+
+fn branch(w: mut Region, x: i32, z: i32, node: Branch, place: bool) -> bool {
+    let dx = node.x - x
+    let dy = node.y - node.base
+    let dz = node.z - z
+    let steps = dx.abs().max(dy.abs()).max(dz.abs())
+    if steps == 0 { return true }
+    let offset = if place { 0.5 } else { 0.0 }
+    for i in 0..steps + 1 {
+        let ratio = f64(i) / f64(steps)
+        let a = i32.saturate((f64(x) + f64(dx) * ratio + offset).floor())
+        let b = i32.saturate((f64(node.base) + f64(dy) * ratio + offset).floor())
+        let c = i32.saturate((f64(z) + f64(dz) * ratio + offset).floor())
+        if place { w.put(a, b, c, 17) }
+        else if not clear(w, a, b, c, 0) { return false }
+    }
+    return true
+}
+
+fn oak(w: mut Region, source: mut Random, x: i32, y: i32, z: i32) {
+    var r = Random.new(source.long())
+    var h = 5 + r.below(12)
+    let soil = w.get(x, y - 1, z)
+    if soil != 2 and soil != 3 { return }
+    for i in 0..h {
+        if not clear(w, x, y + i, z, 0) {
+            if i < 6 { return }
+            h = i
+            break
+        }
+    }
+    let top = y + i32.saturate(f64(h) * 0.618)
+    let n = i32.saturate(1.382 + f64(h * h) / 169.0)
+    var nodes = List<Branch>()
+    nodes.push(Branch { x: x, y: y + h - 5, z: z, base: top })
+    for row in 0..h - 4 {
+        let level = h - 5 - row
+        if f64(level) < f64(h) * 0.3 { break }
+        let radius = f32.nearest(f64(level * (h - level)).sqrt()) * 0.5f32
+        let b = y + level - 1
+        for _ in 0..n {
+            let distance = f64(radius) * (f64(r.unit()) + 0.328)
+            let angle = f64(r.unit()) * 2.0 * 3.14159
+            let a = i32.saturate((distance * sin(angle) + f64(x) + 0.5).floor())
+            let c = i32.saturate((distance * cos(angle) + f64(z) + 0.5).floor())
+            var free = true
+            for j in b..b + 6 { if not clear(w, a, j, c, 0) { free = false } }
+            if not free { continue }
+            let drop = f64((x - a) * (x - a) + (z - c) * (z - c)).sqrt() * 0.381
+            let node = Branch { x: a, y: b, z: c, base: top.min(i32.saturate(f64(b) - drop)) }
+            if branch(mut w, x, z, node, false) { nodes.push(node) }
+        }
+    }
+    for node in nodes {
+        for i in 0..5 {
+            let radius = if i == 0 or i == 4 { 2 } else { 3 }
+            for a in -radius..radius + 1 {
+                for c in -radius..radius + 1 {
+                    let u = a.abs() * 2 + 1
+                    let v = c.abs() * 2 + 1
+                    if u * u + v * v <= radius * radius * 4 and w.get(node.x + a, node.y + i, node.z + c) == 0 {
+                        w.put(node.x + a, node.y + i, node.z + c, 18)
+                    }
+                }
+            }
+        }
+    }
+    trunk(mut w, x, y, z, top - y + 1, 17)
+    for node in nodes {
+        if f64(node.base - y) >= f64(h) * 0.2 { _ = branch(mut w, x, z, node, true) }
+    }
+}
+
+pub fn trees(w: mut Region, r: mut Random, x: i32, z: i32, kind: Biome, xyz: List<f64>, perm: List<u8>) {
+    // Beta samples this field in the XY plane at Z zero.
+    let density = perlin_3d_forest(xyz, perm, 74, 8, x / 2, z / 2)
+    let extra = i32.saturate((density / 8.0 + r.fraction() * 4.0 + 4.0) / 3.0)
+    var count = if r.below(10) == 0 { 1 } else { 0 }
+    if kind == Biome.Forest or kind == Biome.Rainforest or kind == Biome.Taiga { count += extra + 5 }
+    if kind == Biome.Seasonal { count += extra + 2 }
+    if kind == Biome.Desert or kind == Biome.Tundra or kind == Biome.Plains { count -= 20 }
+    for _ in 0..count {
+        let a = x + 8 + r.below(16)
+        let c = z + 8 + r.below(16)
+        let b = w.height(a, c)
+        if kind == Biome.Taiga { spruce(mut w, mut r, a, b, c) }
+        else if kind == Biome.Forest and r.below(5) == 0 { small(mut w, mut r, a, b, c, true) }
+        else {
+            let chance = if kind == Biome.Forest or kind == Biome.Rainforest { 3 } else { 10 }
+            if r.below(chance) == 0 { oak(mut w, mut r, a, b, c) }
+            else { small(mut w, mut r, a, b, c, false) }
+        }
+    }
+}

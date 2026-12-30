@@ -1,0 +1,550 @@
+module terrain
+
+import noise.{Random, build_climate_layer, build_terrain_layer, perlin_2d_5x5, perlin_2d_16x16, perlin_3d_5x5x17, perlin_3d_xz16, simplex_grid16}
+import caves.{carve}
+
+const LCG_MUL: i64 = 25214903917i64
+const LCG_MASK: i64 = 0xffffffffffffi64
+
+pub struct Climate {
+    pub heat: f64
+    pub rain: f64
+}
+
+extern "C" {
+    fn beta_weather(seed: i64, cx: i32, cz: i32, data: *f64, write: i32) -> i32
+    fn beta_cache(seed: i64, x: i32, z: i32, data: *u8, max_stone: *u8, write: i32) -> i32
+    fn beta_terrain_seed(seed: i64, xyz: *f64, perm: *u8, write: i32) -> i32
+    fn beta_climate_seed(seed: i64, xy: *f64, perm: *u8, perm12: *u8, write: i32) -> i32
+}
+
+fn sample_raw(seed: i64, x: i32, z: i32, values: mut [f64; 512]) {
+    var xy: [f64; 20] = [0.0; 20]
+    var perm: [u8; 2560] = [0u8; 2560]
+    var perm12: [u8; 2560] = [0u8; 2560]
+    if unsafe { beta_climate_seed(seed, xy.as_mut_ptr(), perm.as_mut_ptr(), perm12.as_mut_ptr(), 0) } == 0 {
+        var a = Random.new(seed * 9871)
+        var b = Random.new(seed * 39811)
+        var c = Random.new(seed * 543321)
+        for k in 0usize..4usize { build_climate_layer(mut a, mut xy, mut perm, mut perm12, k) }
+        for k in 4usize..8usize { build_climate_layer(mut b, mut xy, mut perm, mut perm12, k) }
+        for k in 8usize..10usize { build_climate_layer(mut c, mut xy, mut perm, mut perm12, k) }
+        _ = unsafe { beta_climate_seed(seed, xy.as_mut_ptr(), perm.as_mut_ptr(), perm12.as_mut_ptr(), 1) }
+    }
+    var var_grid: [f64; 256] = [0.0; 256]
+    var heat_grid: [f64; 256] = [0.0; 256]
+    var rain_grid: [f64; 256] = [0.0; 256]
+    simplex_grid16(xy, perm, perm12, 8, 2, x, z, 0.25, 1.0 / 1.7, mut var_grid)
+    simplex_grid16(xy, perm, perm12, 0, 4, x, z, f64(0.025f32), 0.25, mut heat_grid)
+    simplex_grid16(xy, perm, perm12, 4, 4, x, z, f64(0.05f32), 1.0 / 3.0, mut rain_grid)
+    for idx in 0usize..256usize {
+        let v = var_grid[idx] * 1.1 + 0.5
+        let t = (heat_grid[idx] * 0.15 + 0.7) * 0.99 + v * 0.01
+        let h = (rain_grid[idx] * 0.15 + 0.5) * 0.998 + v * 0.002
+        let one_t = 1.0 - t
+        values[idx] = (1.0 - one_t * one_t).max(0.0).min(1.0)
+        values[256 + idx] = h.max(0.0).min(1.0)
+    }
+}
+
+// Fetch an aligned 16x16 chunk climate tile into `values` ([0..256]=heat, [256..512]=rain).
+pub fn climate_chunk(seed: i64, cx: i32, cz: i32, values: mut [f64; 512]) {
+    if unsafe { beta_weather(seed, cx, cz, values.as_mut_ptr(), 0) } != 0 { return }
+    sample_raw(seed, cx * 16, cz * 16, mut values)
+    _ = unsafe { beta_weather(seed, cx, cz, values.as_mut_ptr(), 1) }
+}
+
+pub fn climate(seed: i64, x: i32, z: i32) -> List<Climate> {
+    var values: [f64; 512] = [0.0; 512]
+    if (x & 15) == 0 and (z & 15) == 0 {
+        climate_chunk(seed, x >> 4, z >> 4, mut values)
+    } else if (x & 15) == 8 and (z & 15) == 8 {
+        let cx = x >> 4
+        let cz = z >> 4
+        var t00: [f64; 512] = [0.0; 512]
+        var t01: [f64; 512] = [0.0; 512]
+        var t10: [f64; 512] = [0.0; 512]
+        var t11: [f64; 512] = [0.0; 512]
+        climate_chunk(seed, cx, cz, mut t00)
+        climate_chunk(seed, cx, cz + 1, mut t01)
+        climate_chunk(seed, cx + 1, cz, mut t10)
+        climate_chunk(seed, cx + 1, cz + 1, mut t11)
+        for a in 0usize..8usize {
+            for c in 0usize..8usize {
+                let s00 = (a + 8) * 16 + (c + 8)
+                let d00 = a * 16 + c
+                values[d00] = t00[s00]
+                values[256 + d00] = t00[256 + s00]
+                let s01 = (a + 8) * 16 + c
+                let d01 = a * 16 + (c + 8)
+                values[d01] = t01[s01]
+                values[256 + d01] = t01[256 + s01]
+                let s10 = a * 16 + (c + 8)
+                let d10 = (a + 8) * 16 + c
+                values[d10] = t10[s10]
+                values[256 + d10] = t10[256 + s10]
+                let s11 = a * 16 + c
+                let d11 = (a + 8) * 16 + (c + 8)
+                values[d11] = t11[s11]
+                values[256 + d11] = t11[256 + s11]
+            }
+        }
+    } else {
+        sample_raw(seed, x, z, mut values)
+    }
+    var result = List<Climate>()
+    result.reserve(256)
+    for i in 0usize..256usize {
+        result.push(Climate { heat: values[i], rain: values[256 + i] })
+    }
+    return result
+}
+
+// only sample the noise fields that contribute to each density point
+pub fn density_masks(weights: [f64; 425], low_masks: mut [u32; 25], high_masks: mut [u32; 25]) {
+    for col in 0usize..25usize {
+        let base = col * 17
+        var lm = 0u32
+        var hm = 0u32
+        for y in 0usize..17usize {
+            let w = (weights[base + y] / 10.0 + 1.0) * 0.5
+            let bit = 1u32 << u32.wrap(y)
+            if w <= 1.0 { lm |= bit }
+            if w >= 0.0 { hm |= bit }
+        }
+        low_masks[col] = lm
+        high_masks[col] = hm
+    }
+}
+
+fn densities(cx: i32, cz: i32, weather: [f64; 512], xyz: List<f64>, perm: List<u8>, grid: mut [f64; 425]) {
+    let x0 = cx * 4
+    let z0 = cz * 4
+    var rough_grid: [f64; 25] = [0.0; 25]
+    var depth_grid: [f64; 25] = [0.0; 25]
+    perlin_2d_5x5(xyz, perm, 48, 10, x0, z0, 1.121, mut rough_grid)
+    perlin_2d_5x5(xyz, perm, 58, 16, x0, z0, 200.0, mut depth_grid)
+
+    let all_masks: [u32; 25] = [0x1ffffu32; 25]
+    var weights: [f64; 425] = [0.0; 425]
+    perlin_3d_5x5x17(xyz, perm, 32, 8, x0, z0, 684.412 / 80.0, 684.412 / 160.0, all_masks, mut weights)
+
+    var low_masks: [u32; 25] = [0u32; 25]
+    var high_masks: [u32; 25] = [0u32; 25]
+    density_masks(weights, mut low_masks, mut high_masks)
+
+    var low_grid: [f64; 425] = [0.0; 425]
+    var high_grid: [f64; 425] = [0.0; 425]
+    perlin_3d_5x5x17(xyz, perm, 0, 16, x0, z0, 684.412, 684.412, low_masks, mut low_grid)
+    perlin_3d_5x5x17(xyz, perm, 16, 16, x0, z0, 684.412, 684.412, high_masks, mut high_grid)
+
+    for i in 0..5 {
+        for j in 0..5 {
+            let col = usize.wrap(i * 5 + j)
+            // The five climate samples are three blocks apart, unlike the four-block density cells.
+            let widx = usize.wrap((3 * i + 1) * 16 + 3 * j + 1)
+            let dry = 1.0 - weather[widx] * weather[256 + widx]
+            let square = dry * dry
+            let scale = (rough_grid[col] + 256.0) / 512.0
+            var height = depth_grid[col] / 8000.0
+            if height < 0.0 { height *= -0.3 }
+            height = height * 3.0 - 2.0
+            var relief = 0.5
+            if height < 0.0 {
+                height = (height / 2.0).max(-1.0) / 1.4 / 2.0
+            } else {
+                height = height.min(1.0) / 8.0
+                relief += (scale * (1.0 - square * square)).max(0.0).min(1.0)
+            }
+            let center = 8.5 + height * 17.0 / 4.0
+            let base = col * 17
+            for y in 0usize..17usize {
+                let idx = base + y
+                let w = (weights[idx] / 10.0 + 1.0) * 0.5
+                let bias = (f64(i32.wrap(y)) - center) * 12.0 / relief
+                let noise = if w < 0.0 {
+                    low_grid[idx]
+                } else if w > 1.0 {
+                    high_grid[idx]
+                } else {
+                    low_grid[idx] + (high_grid[idx] - low_grid[idx]) * w
+                }
+                var value = noise / 512.0 - bias.min(bias * 4.0)
+                if y > 13 {
+                    let fade = f64(f32.nearest(i32.wrap(y) - 13) / 3.0f32)
+                    value = value * (1.0 - fade) - 10.0 * fade
+                }
+                grid[idx] = value
+            }
+        }
+    }
+}
+
+fn stone(grid: [f64; 425], weather: [f64; 512], max_stone_out: mut u8) -> List<u8> {
+    var blocks = List<u8>()
+    blocks.reserve(32768)
+    var max_stone = 0
+    var a: [f64; 8] = [0.0; 8]
+    var b: [f64; 8] = [0.0; 8]
+    var c: [f64; 8] = [0.0; 8]
+    var d: [f64; 8] = [0.0; 8]
+    unsafe {
+        blocks.set_len(32768)
+        let bptr = blocks.as_mut_ptr()
+        for ix in 0..4 {
+            for iz in 0..4 {
+                let cell_base = usize.wrap((ix * 5 + iz) * 17)
+                for iy in 0..16 {
+                    let k = cell_base + usize.wrap(iy)
+                    let c000 = grid[k]
+                    let c001 = grid[k + 1]
+                    let c100 = grid[k + 85]
+                    let c101 = grid[k + 86]
+                    let c010 = grid[k + 17]
+                    let c011 = grid[k + 18]
+                    let c110 = grid[k + 102]
+                    let c111 = grid[k + 103]
+                    let y_base = usize.wrap(iy * 8)
+
+                    // Fast path for uniform all-stone or all-air/water 4x8x4 density cells.
+                    if c000 > 1e-100 and c001 > 1e-100 and c100 > 1e-100 and c101 > 1e-100 and c010 > 1e-100 and c011 > 1e-100 and c110 > 1e-100 and c111 > 1e-100 {
+                        if iy * 8 + 7 > max_stone { max_stone = iy * 8 + 7 }
+                        for i in 0..4 {
+                            let x_row = (ix * 4 + i) * 16 + iz * 4
+                            for j in 0..4 {
+                                let p = bptr.add(usize.wrap(x_row + j) * 128 + y_base)
+                                for sy in 0usize..8usize { p.add(sy).write(1u8) }
+                            }
+                        }
+                        continue
+                    }
+                    if c000 <= 0.0 and c001 <= 0.0 and c100 <= 0.0 and c101 <= 0.0 and c010 <= 0.0 and c011 <= 0.0 and c110 <= 0.0 and c111 <= 0.0 {
+                        let fill = if iy >= 8 { 0u8 } else { 9u8 }
+                        for i in 0..4 {
+                            let x_row = (ix * 4 + i) * 16 + iz * 4
+                            for j in 0..4 {
+                                let col = usize.wrap(x_row + j)
+                                let p = bptr.add(col * 128 + y_base)
+                                for sy in 0usize..8usize { p.add(sy).write(fill) }
+                                if iy == 7 and weather[col] < 0.5 { p.add(7).write(79u8) }
+                            }
+                        }
+                        continue
+                    }
+
+                    for sy in 0usize..8usize {
+                        let dy = f64(i32.wrap(sy)) * 0.125
+                        a[sy] = c000 + (c001 - c000) * dy
+                        b[sy] = c100 + (c101 - c100) * dy
+                        c[sy] = c010 + (c011 - c010) * dy
+                        d[sy] = c110 + (c111 - c110) * dy
+                    }
+                    var cell_stone = false
+                    for i in 0..4 {
+                        let dx = f64(i) * 0.25
+                        let x_row = (ix * 4 + i) * 16 + iz * 4
+                        for j in 0..4 {
+                            let dz = f64(j) * 0.25
+                            let col = usize.wrap(x_row + j)
+                            let p = bptr.add(col * 128 + y_base)
+                            if iy >= 8 {
+                                for sy in 0usize..8usize {
+                                    let left = a[sy] + (b[sy] - a[sy]) * dx
+                                    let right = c[sy] + (d[sy] - c[sy]) * dx
+                                    let density = left + (right - left) * dz
+                                    let blk = if density > 0.0 { cell_stone = true; 1u8 } else { 0u8 }
+                                    p.add(sy).write(blk)
+                                }
+                            } else if iy < 7 {
+                                for sy in 0usize..8usize {
+                                    let left = a[sy] + (b[sy] - a[sy]) * dx
+                                    let right = c[sy] + (d[sy] - c[sy]) * dx
+                                    let density = left + (right - left) * dz
+                                    let blk = if density > 0.0 { cell_stone = true; 1u8 } else { 9u8 }
+                                    p.add(sy).write(blk)
+                                }
+                            } else {
+                                let top_fluid = if weather[col] < 0.5 { 79u8 } else { 9u8 }
+                                for sy in 0usize..7usize {
+                                    let left = a[sy] + (b[sy] - a[sy]) * dx
+                                    let right = c[sy] + (d[sy] - c[sy]) * dx
+                                    let density = left + (right - left) * dz
+                                    let blk = if density > 0.0 { cell_stone = true; 1u8 } else { 9u8 }
+                                    p.add(sy).write(blk)
+                                }
+                                let left7 = a[7] + (b[7] - a[7]) * dx
+                                let right7 = c[7] + (d[7] - c[7]) * dx
+                                let blk7 = if left7 + (right7 - left7) * dz > 0.0 { cell_stone = true; 1u8 } else { top_fluid }
+                                p.add(7).write(blk7)
+                            }
+                        }
+                    }
+                    if cell_stone and iy * 8 + 7 > max_stone { max_stone = iy * 8 + 7 }
+                }
+            }
+        }
+    }
+    max_stone_out = u8.wrap(max_stone)
+    return blocks
+}
+
+pub fn stone_nether(grid: [f64; 425], solid_floor: bool) -> List<u8> {
+    var blocks = List<u8>()
+    blocks.reserve(32768)
+    var a: [f64; 8] = [0.0; 8]
+    var b: [f64; 8] = [0.0; 8]
+    var c: [f64; 8] = [0.0; 8]
+    var d: [f64; 8] = [0.0; 8]
+    let iy_start = if solid_floor { 1 } else { 0 }
+    unsafe {
+        blocks.set_len(32768)
+        let bptr = blocks.as_mut_ptr()
+        for ix in 0..4 {
+            for iz in 0..4 {
+                let cell_base = usize.wrap((ix * 5 + iz) * 17)
+                if solid_floor {
+                    // Outside the Far Lands, iy == 0 (y=0..7) is guaranteed > 0 at all 8 corners.
+                    for i in 0..4 {
+                        let x_row = (ix * 4 + i) * 16 + iz * 4
+                        for j in 0..4 {
+                            let p = bptr.add(usize.wrap(x_row + j) * 128)
+                            for sy in 0usize..8usize { p.add(sy).write(87u8) }
+                        }
+                    }
+                }
+                for iy in iy_start..16 {
+                    let k = cell_base + usize.wrap(iy)
+                    let c000 = grid[k]
+                    let c001 = grid[k + 1]
+                    let c100 = grid[k + 85]
+                    let c101 = grid[k + 86]
+                    let c010 = grid[k + 17]
+                    let c011 = grid[k + 18]
+                    let c110 = grid[k + 102]
+                    let c111 = grid[k + 103]
+                    let y_base = usize.wrap(iy * 8)
+
+                    if c000 > 1e-100 and c001 > 1e-100 and c100 > 1e-100 and c101 > 1e-100 and c010 > 1e-100 and c011 > 1e-100 and c110 > 1e-100 and c111 > 1e-100 {
+                        for i in 0..4 {
+                            let x_row = (ix * 4 + i) * 16 + iz * 4
+                            for j in 0..4 {
+                                let p = bptr.add(usize.wrap(x_row + j) * 128 + y_base)
+                                for sy in 0usize..8usize { p.add(sy).write(87u8) }
+                            }
+                        }
+                        continue
+                    }
+                    if c000 <= 0.0 and c001 <= 0.0 and c100 <= 0.0 and c101 <= 0.0 and c010 <= 0.0 and c011 <= 0.0 and c110 <= 0.0 and c111 <= 0.0 {
+                        let fill = if iy >= 4 { 0u8 } else { 11u8 }
+                        for i in 0..4 {
+                            let x_row = (ix * 4 + i) * 16 + iz * 4
+                            for j in 0..4 {
+                                let p = bptr.add(usize.wrap(x_row + j) * 128 + y_base)
+                                for sy in 0usize..8usize { p.add(sy).write(fill) }
+                            }
+                        }
+                        continue
+                    }
+
+                    for sy in 0usize..8usize {
+                        let dy = f64(i32.wrap(sy)) * 0.125
+                        a[sy] = c000 + (c001 - c000) * dy
+                        b[sy] = c100 + (c101 - c100) * dy
+                        c[sy] = c010 + (c011 - c010) * dy
+                        d[sy] = c110 + (c111 - c110) * dy
+                    }
+                    let empty_id = if iy >= 4 { 0u8 } else { 11u8 }
+                    for i in 0..4 {
+                        let dx = f64(i) * 0.25
+                        let x_row = (ix * 4 + i) * 16 + iz * 4
+                        for j in 0..4 {
+                            let dz = f64(j) * 0.25
+                            let p = bptr.add(usize.wrap(x_row + j) * 128 + y_base)
+                            for sy in 0usize..8usize {
+                                let left = a[sy] + (b[sy] - a[sy]) * dx
+                                let right = c[sy] + (d[sy] - c[sy]) * dx
+                                let blk = if left + (right - left) * dz > 0.0 { 87u8 } else { empty_id }
+                                p.add(sy).write(blk)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return blocks
+}
+
+fn surface(blocks: mut List<u8>, cx: i32, cz: i32, weather: [f64; 512], xyz: List<f64>, perm: List<u8>) {
+    let r = Random.new(i64(cx) * 341873128712i64 + i64(cz) * 132897987541i64)
+    var sand: [f64; 256] = [0.0; 256]
+    var thickness: [f64; 256] = [0.0; 256]
+    var gravel_grid: [f64; 256] = [0.0; 256]
+    perlin_3d_xz16(xyz, perm, 40, 4, cx * 16, cz * 16, 0.03125, mut sand)
+    perlin_3d_xz16(xyz, perm, 44, 4, cx * 16, cz * 16, 0.0625, mut thickness)
+    perlin_2d_16x16(xyz, perm, 40, 4, cx * 16, cz * 16, 0.03125, mut gravel_grid)
+    // Surface random draws advance Z-major, even for empty blocks.
+    var st = r.state
+    unsafe {
+        let bptr = blocks.as_mut_ptr()
+        for z in 0..16 {
+            for x in 0..16 {
+                let i = usize.wrap(x * 16 + z)
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let h1 = f64(i32.wrap(st >> 22)) * 134217728.0
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let f1 = (h1 + f64(i32.wrap(st >> 21))) / 9007199254740992.0
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let h2 = f64(i32.wrap(st >> 22)) * 134217728.0
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let f2 = (h2 + f64(i32.wrap(st >> 21))) / 9007199254740992.0
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let h3 = f64(i32.wrap(st >> 22)) * 134217728.0
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let f3 = (h3 + f64(i32.wrap(st >> 21))) / 9007199254740992.0
+
+                let sandy = sand[i] + f1 * 0.2 > 0.0
+                let gravel = gravel_grid[i] + f2 * 0.2 > 3.0
+                let depth = i32.saturate(thickness[i] / 3.0 + 3.0 + f3 * 0.25)
+                let temp = f32.nearest(i32.saturate(weather[i] * 63.0)) / 63.0f32
+                let rain = f32.nearest(i32.saturate(weather[256 + i] * 63.0)) / 63.0f32
+                let desert = temp >= 0.95f32 and temp * rain < 0.2f32
+                var top = if desert { 12u8 } else { 2u8 }
+                var fill = if desert { 12u8 } else { 3u8 }
+                var left = -1
+                let col = bptr.add(i * 128)
+
+                // Rows y = 127 down to 5: y <= r.below(5) is always false, so advance RNG without % 5.
+                for row in 0..123 {
+                    let y = 127 - row
+                    let cell = col.add(usize.wrap(y))
+                    st = (st * LCG_MUL + 11) & LCG_MASK
+                    if (st >> 17) >= 2147483645i64 {
+                        while (st >> 17) >= 2147483645i64 {
+                            st = (st * LCG_MUL + 11) & LCG_MASK
+                        }
+                    }
+                    let blk = cell.read()
+                    if blk == 0u8 {
+                        left = -1
+                    } else if blk == 1u8 {
+                        if left == -1 {
+                            if depth <= 0 {
+                                top = 0
+                                fill = 1
+                            } else if y >= 60 and y <= 65 {
+                                top = if sandy { 12u8 } else if gravel { 0u8 } else if desert { 12u8 } else { 2u8 }
+                                fill = if sandy { 12u8 } else if gravel { 13u8 } else if desert { 12u8 } else { 3u8 }
+                            }
+                            if y < 64 and top == 0 { top = 9 }
+                            left = depth
+                            cell.write(if y >= 63 { top } else { fill })
+                        } else if left > 0 {
+                            left -= 1
+                            cell.write(fill)
+                            if left == 0 and fill == 12 {
+                                st = (st * LCG_MUL + 11) & LCG_MASK
+                                left = i32.wrap(st >> 46)
+                                fill = 24
+                            }
+                        }
+                    }
+                }
+
+                // Rows y = 4 down to 0: bedrock check with constant % 5.
+                for row in 0..5 {
+                    let y = 4 - row
+                    let cell = col.add(usize.wrap(y))
+                    st = (st * LCG_MUL + 11) & LCG_MASK
+                    while (st >> 17) >= 2147483645i64 {
+                        st = (st * LCG_MUL + 11) & LCG_MASK
+                    }
+                    let roll = i32.wrap(st >> 17) % 5
+                    if y <= roll {
+                        cell.write(7u8)
+                    } else {
+                        let blk = cell.read()
+                        if blk == 0u8 {
+                            left = -1
+                        } else if blk == 1u8 {
+                            if left == -1 {
+                                if depth <= 0 {
+                                    top = 0
+                                    fill = 1
+                                }
+                                left = depth
+                                cell.write(fill)
+                            } else if left > 0 {
+                                left -= 1
+                                cell.write(fill)
+                                if left == 0 and fill == 12 {
+                                    st = (st * LCG_MUL + 11) & LCG_MASK
+                                    left = i32.wrap(st >> 46)
+                                    fill = 24
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct Generator {
+    pub seed: i64
+    pub xyz: List<f64>
+    pub perm: List<u8>
+}
+
+impl Generator {
+    pub fn new(seed: i64) -> Generator {
+        var xyz = List<f64>()
+        xyz.reserve(82 * 3)
+        var perm = List<u8>()
+        perm.reserve(82 * 256)
+        unsafe {
+            xyz.set_len(82 * 3)
+            perm.set_len(82 * 256)
+            if beta_terrain_seed(seed, xyz.as_mut_ptr(), perm.as_mut_ptr(), 0) != 0 {
+                return Generator { seed: seed, xyz: xyz, perm: perm }
+            }
+        }
+        // All nine chunks share the permutations. Tree noise continues the terrain stream.
+        var r = Random.new(seed)
+        for k in 0usize..82usize { build_terrain_layer(mut r, mut xyz, mut perm, k) }
+        _ = unsafe { beta_terrain_seed(seed, xyz.as_mut_ptr(), perm.as_mut_ptr(), 1) }
+        return Generator { seed: seed, xyz: xyz, perm: perm }
+    }
+
+    pub fn cached(self, cx: i32, cz: i32) -> List<u8> {
+        var data = List<u8>()
+        data.reserve(32768)
+        var ms: [u8; 1] = [127u8]
+        if unsafe { beta_cache(self.seed, cx, cz, data.as_mut_ptr(), ms.as_mut_ptr(), 0) } != 0 {
+            unsafe { data.set_len(32768) }
+            return data
+        }
+        var max_stone = 127u8
+        var blocks = self.generate_with_max(cx, cz, mut max_stone)
+        ms[0] = max_stone
+        _ = unsafe { beta_cache(self.seed, cx, cz, blocks.as_mut_ptr(), ms.as_mut_ptr(), 1) }
+        return blocks
+    }
+
+    pub fn generate_with_max(self, cx: i32, cz: i32, max_stone: mut u8) -> List<u8> {
+        var weather: [f64; 512] = [0.0; 512]
+        climate_chunk(self.seed, cx, cz, mut weather)
+        var grid: [f64; 425] = [0.0; 425]
+        densities(cx, cz, weather, self.xyz, self.perm, mut grid)
+        var blocks = stone(grid, weather, mut max_stone)
+        surface(mut blocks, cx, cz, weather, self.xyz, self.perm)
+        carve(mut blocks, self.seed, cx, cz, false)
+        return blocks
+    }
+
+    pub fn generate(self, cx: i32, cz: i32) -> List<u8> {
+        var max_stone = 127u8
+        return self.generate_with_max(cx, cz, mut max_stone)
+    }
+}

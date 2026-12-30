@@ -1,0 +1,759 @@
+module noise
+
+const LCG_MUL: i64 = 25214903917i64
+const LCG_MASK: i64 = 0xffffffffffffi64
+
+const GX: [f64; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+const GY: [f64; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+const GZ: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+
+// Java Random consumes a different number of bits for each operation.
+pub struct Random {
+    pub state: i64
+}
+
+impl Random {
+    pub fn new(seed: i64) -> Random {
+        return Random { state: seed ^ 0x5deece66di64 }
+    }
+
+    pub fn below(mut self, bound: i32) -> i32 {
+        if (bound & (bound - 1)) == 0 {
+            self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+            return i32.wrap(((self.state >> 17) * i64(bound)) >> 31)
+        }
+        loop {
+            self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+            let draw = i32.wrap(self.state >> 17)
+            let value = draw % bound
+            if draw - value + (bound - 1) >= 0 { return value }
+        }
+    }
+
+    pub fn long(mut self) -> i64 {
+        self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+        let hi = i64(i32.wrap(self.state >> 16)) << 32
+        self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+        return hi + i64(i32.wrap(self.state >> 16))
+    }
+
+    pub fn unit(mut self) -> f32 {
+        self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+        return f32.nearest(i32.wrap(self.state >> 24)) / 16777216.0f32
+    }
+
+    pub fn fraction(mut self) -> f64 {
+        self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+        let high = f64(i32.wrap(self.state >> 22)) * 134217728.0
+        self.state = (self.state * LCG_MUL + 11) & LCG_MASK
+        return (high + f64(i32.wrap(self.state >> 21))) / 9007199254740992.0
+    }
+}
+
+pub fn mix(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+pub fn build_terrain_layer(r: mut Random, xyz: mut List<f64>, perm: mut List<u8>, idx: usize) {
+    let base3 = idx * 3
+    xyz[base3] = r.fraction() * 256.0
+    xyz[base3 + 1] = r.fraction() * 256.0
+    xyz[base3 + 2] = r.fraction() * 256.0
+    let po = idx * 256
+    for i in 0usize..256usize { perm[po + i] = u8.wrap(i) }
+    for i in 0..256 {
+        let j = usize.wrap(i + r.below(256 - i))
+        let old = perm[po + j]
+        perm[po + j] = perm[po + usize.wrap(i)]
+        perm[po + usize.wrap(i)] = old
+    }
+}
+
+pub fn build_climate_layer(r: mut Random, xy: mut [f64; 20], perm: mut [u8; 2560], perm12: mut [u8; 2560], idx: usize) {
+    xy[idx * 2] = r.fraction() * 256.0
+    xy[idx * 2 + 1] = r.fraction() * 256.0
+    _ = r.fraction() * 256.0
+    let po = idx * 256
+    for i in 0usize..256usize { perm[po + i] = u8.wrap(i) }
+    for i in 0..256 {
+        let j = usize.wrap(i + r.below(256 - i))
+        let old = perm[po + j]
+        perm[po + j] = perm[po + usize.wrap(i)]
+        perm[po + usize.wrap(i)] = old
+    }
+    for i in 0usize..256usize { perm12[po + i] = perm[po + i] % 12 }
+}
+
+// Accumulate 2D simplex octaves over a 16x16 grid [x0..x0+16) x [z0..z0+16).
+pub fn simplex_grid16(xy: [f64; 20], perm: [u8; 2560], perm12: [u8; 2560], start: usize, count: usize, x0: i32, z0: i32, scale: f64, step: f64, out: mut [f64; 256]) {
+    let f2 = 0.3660254037844386
+    let g2 = 0.21132486540518713
+    let g2_2 = 2.0 * g2
+    var freq = 1.0
+    var gain = 0.55
+    unsafe {
+        let p_base = perm.as_ptr()
+        let p12_base = perm12.as_ptr()
+        let out_ptr = out.as_mut_ptr()
+        var zs: [f64; 16] = [0.0; 16]
+        for k in start..start + count {
+            let factor = scale / 1.5 * freq
+            let lx = xy[k * 2]
+            let ly = xy[k * 2 + 1]
+            let p = p_base.add(k * 256)
+            let p12 = p12_base.add(k * 256)
+            for j in 0..16 {
+                zs[usize.wrap(j)] = f64(z0 + j) * factor + ly
+            }
+            for i in 0..16 {
+                let x = f64(x0 + i) * factor + lx
+                let row_ptr = out_ptr.add(usize.wrap(i * 16))
+                for j in 0usize..16usize {
+                    let z = zs[j]
+                    let skew = (x + z) * f2
+                    let xs = x + skew
+                    let zs_ = z + skew
+                    let ci = if xs > 0.0 { i32.saturate(xs) } else { i32.saturate(xs) - 1 }
+                    let cj = if zs_ > 0.0 { i32.saturate(zs_) } else { i32.saturate(zs_) - 1 }
+                    let unskew = f64(ci + cj) * g2
+                    let dx = x - (f64(ci) - unskew)
+                    let dz = z - (f64(cj) - unskew)
+                    let a = if dx > dz { 1 } else { 0 }
+                    let b = 1 - a
+
+                    var first = 0.0
+                    let w0 = 0.5 - dx * dx - dz * dz
+                    if w0 > 0.0 {
+                        let h0 = usize(p12.add(usize.wrap((ci + i32(p.add(usize.wrap(cj & 255)).read())) & 255)).read())
+                        let w02 = w0 * w0
+                        first = (w02 * w02) * (GX[h0] * dx + GY[h0] * dz)
+                    }
+
+                    var middle = 0.0
+                    let mx = dx - f64(a) + g2
+                    let mz = dz - f64(b) + g2
+                    let w1 = 0.5 - mx * mx - mz * mz
+                    if w1 > 0.0 {
+                        let h1 = usize(p12.add(usize.wrap((ci + a + i32(p.add(usize.wrap((cj + b) & 255)).read())) & 255)).read())
+                        let w12 = w1 * w1
+                        middle = (w12 * w12) * (GX[h1] * mx + GY[h1] * mz)
+                    }
+
+                    var last = 0.0
+                    let lx2 = dx - 1.0 + g2_2
+                    let lz2 = dz - 1.0 + g2_2
+                    let w2 = 0.5 - lx2 * lx2 - lz2 * lz2
+                    if w2 > 0.0 {
+                        let h2 = usize(p12.add(usize.wrap((ci + 1 + i32(p.add(usize.wrap((cj + 1) & 255)).read())) & 255)).read())
+                        let w22 = w2 * w2
+                        last = (w22 * w22) * (GX[h2] * lx2 + GY[h2] * lz2)
+                    }
+
+                    let cell = row_ptr.add(j)
+                    cell.write(cell.read() + 70.0 * ((first + middle) + last) * gain)
+                }
+            }
+            gain *= 2.0
+            freq *= step
+        }
+    }
+}
+
+// 2D Perlin noise on a 5x5 grid (rough / depth in terrain densities).
+pub fn perlin_2d_5x5(xyz: List<f64>, perm: List<u8>, start: usize, count: usize, x0: i32, z0: i32, scale: f64, out: mut [f64; 25]) {
+    if (start + count) * 256 > perm.len() or (start + count) * 3 > xyz.len() { panic("noise bounds") }
+    var gain = 1.0
+    var sx = scale
+    var izs: [i32; 5] = [0; 5]
+    var rzs: [f64; 5] = [0.0; 5]
+    var fzs: [f64; 5] = [0.0; 5]
+    unsafe {
+        let xyz_ptr = xyz.as_ptr()
+        let perm_base = perm.as_ptr()
+        let out_ptr = out.as_mut_ptr()
+        for k in start..start + count {
+            let lx = xyz_ptr.add(k * 3).read()
+            let lz = xyz_ptr.add(k * 3 + 2).read()
+            let p = perm_base.add(k * 256)
+            for j in 0..5 {
+                let pz = f64(z0 + j) * sx + lz
+                let wz = i32.saturate(pz)
+                let iz = if pz < f64(wz) { wz - 1 } else { wz }
+                let rz = pz - f64(iz)
+                izs[usize.wrap(j)] = iz
+                rzs[usize.wrap(j)] = rz
+                fzs[usize.wrap(j)] = rz * rz * rz * (rz * (rz * 6.0 - 15.0) + 10.0)
+            }
+            for i in 0..5 {
+                let px = f64(x0 + i) * sx + lx
+                let wx = i32.saturate(px)
+                let ix = if px < f64(wx) { wx - 1 } else { wx }
+                let rx = px - f64(ix)
+                let rx1 = rx - 1.0
+                let fx = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0)
+                let left0 = i32(p.add(usize(p.add(usize.wrap(ix & 255)).read())).read())
+                let right0 = i32(p.add(usize(p.add(usize.wrap((ix + 1) & 255)).read())).read())
+                let row_ptr = out_ptr.add(usize.wrap(i * 5))
+                for j in 0usize..5usize {
+                    let iz = izs[j]
+                    let rz = rzs[j]
+                    let rz1 = rz - 1.0
+                    let left = left0 + iz
+                    let right = right0 + iz
+                    let h00 = usize(p.add(usize.wrap(left & 255)).read() & 15)
+                    let h10 = usize(p.add(usize.wrap(right & 255)).read() & 15)
+                    let h01 = usize(p.add(usize.wrap((left + 1) & 255)).read() & 15)
+                    let h11 = usize(p.add(usize.wrap((right + 1) & 255)).read() & 15)
+                    let d00 = GX[h00] * rx + GZ[h00] * rz
+                    let d10 = GX[h10] * rx1 + GZ[h10] * rz
+                    let d01 = GX[h01] * rx + GZ[h01] * rz1
+                    let d11 = GX[h11] * rx1 + GZ[h11] * rz1
+                    let a = d00 + (d10 - d00) * fx
+                    let b = d01 + (d11 - d01) * fx
+                    let cell = row_ptr.add(j)
+                    cell.write(cell.read() + (a + (b - a) * fzs[j]) * gain)
+                }
+            }
+            gain *= 2.0
+            sx *= 0.5
+        }
+    }
+}
+
+// 2D Perlin noise on a 16x16 grid (gravel in surface).
+pub fn perlin_2d_16x16(xyz: List<f64>, perm: List<u8>, start: usize, count: usize, x0: i32, z0: i32, scale: f64, out: mut [f64; 256]) {
+    if (start + count) * 256 > perm.len() or (start + count) * 3 > xyz.len() { panic("noise bounds") }
+    var gain = 1.0
+    var sx = scale
+    var izs: [i32; 16] = [0; 16]
+    var rzs: [f64; 16] = [0.0; 16]
+    var fzs: [f64; 16] = [0.0; 16]
+    unsafe {
+        let xyz_ptr = xyz.as_ptr()
+        let perm_base = perm.as_ptr()
+        let out_ptr = out.as_mut_ptr()
+        for k in start..start + count {
+            let lx = xyz_ptr.add(k * 3).read()
+            let lz = xyz_ptr.add(k * 3 + 2).read()
+            let p = perm_base.add(k * 256)
+            for j in 0..16 {
+                let pz = f64(z0 + j) * sx + lz
+                let wz = i32.saturate(pz)
+                let iz = if pz < f64(wz) { wz - 1 } else { wz }
+                let rz = pz - f64(iz)
+                izs[usize.wrap(j)] = iz
+                rzs[usize.wrap(j)] = rz
+                fzs[usize.wrap(j)] = rz * rz * rz * (rz * (rz * 6.0 - 15.0) + 10.0)
+            }
+            for i in 0..16 {
+                let px = f64(x0 + i) * sx + lx
+                let wx = i32.saturate(px)
+                let ix = if px < f64(wx) { wx - 1 } else { wx }
+                let rx = px - f64(ix)
+                let rx1 = rx - 1.0
+                let fx = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0)
+                let left0 = i32(p.add(usize(p.add(usize.wrap(ix & 255)).read())).read())
+                let right0 = i32(p.add(usize(p.add(usize.wrap((ix + 1) & 255)).read())).read())
+                let row_ptr = out_ptr.add(usize.wrap(i * 16))
+                for j in 0usize..16usize {
+                    let iz = izs[j]
+                    let rz = rzs[j]
+                    let rz1 = rz - 1.0
+                    let left = left0 + iz
+                    let right = right0 + iz
+                    let h00 = usize(p.add(usize.wrap(left & 255)).read() & 15)
+                    let h10 = usize(p.add(usize.wrap(right & 255)).read() & 15)
+                    let h01 = usize(p.add(usize.wrap((left + 1) & 255)).read() & 15)
+                    let h11 = usize(p.add(usize.wrap((right + 1) & 255)).read() & 15)
+                    let d00 = GX[h00] * rx + GZ[h00] * rz
+                    let d10 = GX[h10] * rx1 + GZ[h10] * rz
+                    let d01 = GX[h01] * rx + GZ[h01] * rz1
+                    let d11 = GX[h11] * rx1 + GZ[h11] * rz1
+                    let a = d00 + (d10 - d00) * fx
+                    let b = d01 + (d11 - d01) * fx
+                    let cell = row_ptr.add(j)
+                    cell.write(cell.read() + (a + (b - a) * fzs[j]) * gain)
+                }
+            }
+            gain *= 2.0
+            sx *= 0.5
+        }
+    }
+}
+
+// 3D Perlin noise on a 16x16 slice at Z=0 where Y spans [y0..y0+16) (beach sand & soil thickness).
+pub fn perlin_3d_xz16(xyz: List<f64>, perm: List<u8>, start: usize, count: usize, x0: i32, y0: i32, scale: f64, out: mut [f64; 256]) {
+    if (start + count) * 256 > perm.len() or (start + count) * 3 > xyz.len() { panic("noise bounds") }
+    var gain = 1.0
+    var s = scale
+    var fys: [f64; 16] = [0.0; 16]
+    var run_iy: [i32; 16] = [0; 16]
+    var run_ry: [f64; 16] = [0.0; 16]
+    var run_start: [usize; 16] = [0usize; 16]
+    var run_end: [usize; 16] = [0usize; 16]
+    unsafe {
+        let xyz_ptr = xyz.as_ptr()
+        let perm_base = perm.as_ptr()
+        let out_ptr = out.as_mut_ptr()
+        for k in start..start + count {
+            let lx = xyz_ptr.add(k * 3).read()
+            let ly = xyz_ptr.add(k * 3 + 1).read()
+            let pz = xyz_ptr.add(k * 3 + 2).read()
+            let p = perm_base.add(k * 256)
+            let wz = i32.saturate(pz)
+            let iz = if pz < f64(wz) { wz - 1 } else { wz }
+            let rz = pz - f64(iz)
+            let rz1 = rz - 1.0
+            let fz = rz * rz * rz * (rz * (rz * 6.0 - 15.0) + 10.0)
+
+            var prev = -1
+            var nruns = 0usize
+            for y in 0..16 {
+                let py = f64(y0 + y) * s + ly
+                let iy = i32.saturate(py.floor())
+                let ry = py - f64(iy)
+                fys[usize.wrap(y)] = ry * ry * ry * (ry * (ry * 6.0 - 15.0) + 10.0)
+                let iy255 = iy & 255
+                if iy255 != prev {
+                    prev = iy255
+                    run_iy[nruns] = iy
+                    run_ry[nruns] = ry
+                    run_start[nruns] = usize.wrap(y)
+                    run_end[nruns] = usize.wrap(y + 1)
+                    nruns += 1
+                } else {
+                    run_end[nruns - 1] = usize.wrap(y + 1)
+                }
+            }
+
+            for i in 0..16 {
+                let px = f64(x0 + i) * s + lx
+                let wx = i32.saturate(px)
+                let ix = if px < f64(wx) { wx - 1 } else { wx }
+                let rx = px - f64(ix)
+                let rx1 = rx - 1.0
+                let fx = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0)
+                let a0 = i32(p.add(usize.wrap(ix & 255)).read())
+                let b0 = i32(p.add(usize.wrap((ix + 1) & 255)).read())
+                let row_ptr = out_ptr.add(usize.wrap(i * 16))
+                for r in 0usize..nruns {
+                    let iy = run_iy[r]
+                    let ry = run_ry[r]
+                    let ry1 = ry - 1.0
+                    let aa = i32(p.add(usize.wrap((a0 + iy) & 255)).read()) + iz
+                    let ab = i32(p.add(usize.wrap((a0 + iy + 1) & 255)).read()) + iz
+                    let ba = i32(p.add(usize.wrap((b0 + iy) & 255)).read()) + iz
+                    let bb = i32(p.add(usize.wrap((b0 + iy + 1) & 255)).read()) + iz
+
+                    let l0 = usize(p.add(usize.wrap(aa & 255)).read() & 15)
+                    let r0 = usize(p.add(usize.wrap(ba & 255)).read() & 15)
+                    let d0l = GX[l0] * rx + GY[l0] * ry + GZ[l0] * rz
+                    let d0r = GX[r0] * rx1 + GY[r0] * ry + GZ[r0] * rz
+                    let e0 = d0l + (d0r - d0l) * fx
+
+                    let l1 = usize(p.add(usize.wrap(ab & 255)).read() & 15)
+                    let r1 = usize(p.add(usize.wrap(bb & 255)).read() & 15)
+                    let d1l = GX[l1] * rx + GY[l1] * ry1 + GZ[l1] * rz
+                    let d1r = GX[r1] * rx1 + GY[r1] * ry1 + GZ[r1] * rz
+                    let e1 = d1l + (d1r - d1l) * fx
+
+                    let l2 = usize(p.add(usize.wrap((aa + 1) & 255)).read() & 15)
+                    let r2 = usize(p.add(usize.wrap((ba + 1) & 255)).read() & 15)
+                    let d2l = GX[l2] * rx + GY[l2] * ry + GZ[l2] * rz1
+                    let d2r = GX[r2] * rx1 + GY[r2] * ry + GZ[r2] * rz1
+                    let e2 = d2l + (d2r - d2l) * fx
+
+                    let l3 = usize(p.add(usize.wrap((ab + 1) & 255)).read() & 15)
+                    let r3 = usize(p.add(usize.wrap((bb + 1) & 255)).read() & 15)
+                    let d3l = GX[l3] * rx + GY[l3] * ry1 + GZ[l3] * rz1
+                    let d3r = GX[r3] * rx1 + GY[r3] * ry1 + GZ[r3] * rz1
+                    let e3 = d3l + (d3r - d3l) * fx
+
+                    let de01 = e1 - e0
+                    let de23 = e3 - e2
+                    for y in run_start[r]..run_end[r] {
+                        let fy = fys[y]
+                        let front = e0 + de01 * fy
+                        let back = e2 + de23 * fy
+                        let cell = row_ptr.add(y)
+                        cell.write(cell.read() + (front + (back - front) * fz) * gain)
+                    }
+                }
+            }
+            gain *= 2.0
+            s *= 0.5
+        }
+    }
+}
+
+// 3D Perlin noise on the 5x5x17 terrain density grid, with per-column 17-bit Y masks.
+pub fn perlin_3d_5x5x17(xyz: List<f64>, perm: List<u8>, start: usize, count: usize, x0: i32, z0: i32, scale: f64, vertical: f64, masks: [u32; 25], out: mut [f64; 425]) {
+    if (start + count) * 256 > perm.len() or (start + count) * 3 > xyz.len() { panic("noise bounds") }
+    var row_masks: [u32; 5] = [0u32; 5]
+    var any_mask = 0u32
+    for i in 0usize..5usize {
+        let rm = masks[i * 5] | masks[i * 5 + 1] | masks[i * 5 + 2] | masks[i * 5 + 3] | masks[i * 5 + 4]
+        row_masks[i] = rm
+        any_mask |= rm
+    }
+    if any_mask == 0u32 { return }
+
+    var gain = 1.0
+    var sx = scale
+    var sy = vertical
+    var izs: [i32; 5] = [0; 5]
+    var rzs: [f64; 5] = [0.0; 5]
+    var fzs: [f64; 5] = [0.0; 5]
+    var fys: [f64; 17] = [0.0; 17]
+    var run_iy: [i32; 17] = [0; 17]
+    var run_ry: [f64; 17] = [0.0; 17]
+    var run_mask: [u32; 17] = [0u32; 17]
+
+    unsafe {
+        let xyz_ptr = xyz.as_ptr()
+        let perm_base = perm.as_ptr()
+        let out_ptr = out.as_mut_ptr()
+        for k in start..start + count {
+            let lx = xyz_ptr.add(k * 3).read()
+            let ly = xyz_ptr.add(k * 3 + 1).read()
+            let lz = xyz_ptr.add(k * 3 + 2).read()
+            let p = perm_base.add(k * 256)
+
+            for j in 0..5 {
+                let pz = f64(z0 + j) * sx + lz
+                let wz = i32.saturate(pz)
+                let iz = if pz < f64(wz) { wz - 1 } else { wz }
+                let rz = pz - f64(iz)
+                izs[usize.wrap(j)] = iz
+                rzs[usize.wrap(j)] = rz
+                fzs[usize.wrap(j)] = rz * rz * rz * (rz * (rz * 6.0 - 15.0) + 10.0)
+            }
+
+            var prev = -1
+            var nruns = 0usize
+            for y in 0..17 {
+                let py = f64(y) * sy + ly
+                let iy = i32.saturate(py.floor())
+                let ry = py - f64(iy)
+                fys[usize.wrap(y)] = ry * ry * ry * (ry * (ry * 6.0 - 15.0) + 10.0)
+                let iy255 = iy & 255
+                let bit = 1u32 << u32.wrap(y)
+                if iy255 != prev {
+                    prev = iy255
+                    run_iy[nruns] = iy
+                    run_ry[nruns] = ry
+                    run_mask[nruns] = bit
+                    nruns += 1
+                } else {
+                    let r = nruns - 1
+                    run_mask[r] |= bit
+                }
+            }
+
+            if nruns == 17usize {
+                // High-frequency octaves (every Y has a distinct lattice cell).
+                for i in 0..5 {
+                    let rm = row_masks[usize.wrap(i)]
+                    if rm == 0u32 { continue }
+                    let px = f64(x0 + i) * sx + lx
+                    let wx = i32.saturate(px)
+                    let ix = if px < f64(wx) { wx - 1 } else { wx }
+                    let rx = px - f64(ix)
+                    let rx1 = rx - 1.0
+                    let mrx = -rx
+                    let mrx1 = -rx1
+                    let fx = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0)
+                    let vfx = f64x2.splat(fx)
+                    let a0 = i32(p.add(usize.wrap(ix & 255)).read())
+                    let b0 = i32(p.add(usize.wrap((ix + 1) & 255)).read())
+                    let row_col = usize.wrap(i * 5)
+                    let m0 = masks[row_col]
+                    let m1 = masks[row_col + 1]
+                    let m2 = masks[row_col + 2]
+                    let m3 = masks[row_col + 3]
+                    let m4 = masks[row_col + 4]
+
+                    var ymask = rm
+                    while ymask != 0u32 {
+                        let y32 = ymask.trailing_zeros()
+                        let y = usize.wrap(y32)
+                        ymask &= ymask - 1u32
+                        let iy = run_iy[y]
+                        let ry = run_ry[y]
+                        let ry1 = ry - 1.0
+                        let fy = fys[y]
+                        let vfy = f64x2.splat(fy)
+                        let aa0 = i32(p.add(usize.wrap((a0 + iy) & 255)).read())
+                        let ab0 = i32(p.add(usize.wrap((a0 + iy + 1) & 255)).read())
+                        let ba0 = i32(p.add(usize.wrap((b0 + iy) & 255)).read())
+                        let bb0 = i32(p.add(usize.wrap((b0 + iy + 1) & 255)).read())
+                        let jm = ((m0 >> y32) & 1u32) | (((m1 >> y32) & 1u32) << 1u32) | (((m2 >> y32) & 1u32) << 2u32) | (((m3 >> y32) & 1u32) << 3u32) | (((m4 >> y32) & 1u32) << 4u32)
+                        if jm == 31u32 {
+                            let mry = -ry
+                            let mry1 = -ry1
+                            let t00 = [
+                                rx + ry, mrx + ry, rx + mry, mrx + mry,
+                                rx, mrx, rx, mrx,
+                                ry, mry, ry, mry,
+                                rx + ry, mry, mrx + ry, mry
+                            ]
+                            let t10 = [
+                                rx1 + ry, mrx1 + ry, rx1 + mry, mrx1 + mry,
+                                rx1, mrx1, rx1, mrx1,
+                                ry, mry, ry, mry,
+                                rx1 + ry, mry, mrx1 + ry, mry
+                            ]
+                            let t01 = [
+                                rx + ry1, mrx + ry1, rx + mry1, mrx + mry1,
+                                rx, mrx, rx, mrx,
+                                ry1, mry1, ry1, mry1,
+                                rx + ry1, mry1, mrx + ry1, mry1
+                            ]
+                            let t11 = [
+                                rx1 + ry1, mrx1 + ry1, rx1 + mry1, mrx1 + mry1,
+                                rx1, mrx1, rx1, mrx1,
+                                ry1, mry1, ry1, mry1,
+                                rx1 + ry1, mry1, mrx1 + ry1, mry1
+                            ]
+                            for j in 0usize..5usize {
+                                let iz = izs[j]
+                                let rz = rzs[j]
+                                let rz1 = rz - 1.0
+                                let vrz = f64x2.splat(rz).with(1, rz1)
+                                let aa = aa0 + iz
+                                let ab = ab0 + iz
+                                let ba = ba0 + iz
+                                let bb = bb0 + iz
+
+                                let l0 = usize(p.add(usize.wrap(aa & 255)).read() & 15)
+                                let r0 = usize(p.add(usize.wrap(ba & 255)).read() & 15)
+                                let l1 = usize(p.add(usize.wrap(ab & 255)).read() & 15)
+                                let r1 = usize(p.add(usize.wrap(bb & 255)).read() & 15)
+                                let l2 = usize(p.add(usize.wrap((aa + 1) & 255)).read() & 15)
+                                let r2 = usize(p.add(usize.wrap((ba + 1) & 255)).read() & 15)
+                                let l3 = usize(p.add(usize.wrap((ab + 1) & 255)).read() & 15)
+                                let r3 = usize(p.add(usize.wrap((bb + 1) & 255)).read() & 15)
+
+                                let vl02 = f64x2.splat(t00[l0]).with(1, t00[l2]) + f64x2.splat(GZ[l0]).with(1, GZ[l2]) * vrz
+                                let vr02 = f64x2.splat(t10[r0]).with(1, t10[r2]) + f64x2.splat(GZ[r0]).with(1, GZ[r2]) * vrz
+                                let e02 = vl02 + (vr02 - vl02) * vfx
+
+                                let vl13 = f64x2.splat(t01[l1]).with(1, t01[l3]) + f64x2.splat(GZ[l1]).with(1, GZ[l3]) * vrz
+                                let vr13 = f64x2.splat(t11[r1]).with(1, t11[r3]) + f64x2.splat(GZ[r1]).with(1, GZ[r3]) * vrz
+                                let e13 = vl13 + (vr13 - vl13) * vfx
+
+                                let fb = e02 + (e13 - e02) * vfy
+                                let cell = out_ptr.add((row_col + j) * 17 + y)
+                                cell.write(cell.read() + (fb[0] + (fb[1] - fb[0]) * fzs[j]) * gain)
+                            }
+                        } else {
+                            var rem = jm
+                            while rem != 0u32 {
+                                let j = usize.wrap(rem.trailing_zeros())
+                                rem &= rem - 1u32
+                                let iz = izs[j]
+                                let rz = rzs[j]
+                                let rz1 = rz - 1.0
+                                let vrz = f64x2.splat(rz).with(1, rz1)
+                                let aa = aa0 + iz
+                                let ab = ab0 + iz
+                                let ba = ba0 + iz
+                                let bb = bb0 + iz
+
+                                let l0 = usize(p.add(usize.wrap(aa & 255)).read() & 15)
+                                let r0 = usize(p.add(usize.wrap(ba & 255)).read() & 15)
+                                let l1 = usize(p.add(usize.wrap(ab & 255)).read() & 15)
+                                let r1 = usize(p.add(usize.wrap(bb & 255)).read() & 15)
+                                let l2 = usize(p.add(usize.wrap((aa + 1) & 255)).read() & 15)
+                                let r2 = usize(p.add(usize.wrap((ba + 1) & 255)).read() & 15)
+                                let l3 = usize(p.add(usize.wrap((ab + 1) & 255)).read() & 15)
+                                let r3 = usize(p.add(usize.wrap((bb + 1) & 255)).read() & 15)
+
+                                let vl02 = f64x2.splat(GX[l0] * rx + GY[l0] * ry).with(1, GX[l2] * rx + GY[l2] * ry) + f64x2.splat(GZ[l0]).with(1, GZ[l2]) * vrz
+                                let vr02 = f64x2.splat(GX[r0] * rx1 + GY[r0] * ry).with(1, GX[r2] * rx1 + GY[r2] * ry) + f64x2.splat(GZ[r0]).with(1, GZ[r2]) * vrz
+                                let e02 = vl02 + (vr02 - vl02) * vfx
+
+                                let vl13 = f64x2.splat(GX[l1] * rx + GY[l1] * ry1).with(1, GX[l3] * rx + GY[l3] * ry1) + f64x2.splat(GZ[l1]).with(1, GZ[l3]) * vrz
+                                let vr13 = f64x2.splat(GX[r1] * rx1 + GY[r1] * ry1).with(1, GX[r3] * rx1 + GY[r3] * ry1) + f64x2.splat(GZ[r1]).with(1, GZ[r3]) * vrz
+                                let e13 = vl13 + (vr13 - vl13) * vfx
+
+                                let fb = e02 + (e13 - e02) * vfy
+                                let cell = out_ptr.add((row_col + j) * 17 + y)
+                                cell.write(cell.read() + (fb[0] + (fb[1] - fb[0]) * fzs[j]) * gain)
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in 0..5 {
+                    let rm = row_masks[usize.wrap(i)]
+                    if rm == 0u32 { continue }
+                    let px = f64(x0 + i) * sx + lx
+                    let wx = i32.saturate(px)
+                    let ix = if px < f64(wx) { wx - 1 } else { wx }
+                    let rx = px - f64(ix)
+                    let rx1 = rx - 1.0
+                    let mrx = -rx
+                    let mrx1 = -rx1
+                    let fx = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0)
+                    let vfx = f64x2.splat(fx)
+                    let a0 = i32(p.add(usize.wrap(ix & 255)).read())
+                    let b0 = i32(p.add(usize.wrap((ix + 1) & 255)).read())
+                    let row_col = usize.wrap(i * 5)
+
+                    for r in 0usize..nruns {
+                        let rmask = run_mask[r]
+                        if (rm & rmask) == 0u32 { continue }
+                        let iy = run_iy[r]
+                        let ry = run_ry[r]
+                        let ry1 = ry - 1.0
+                        let mry = -ry
+                        let mry1 = -ry1
+                        let aa0 = i32(p.add(usize.wrap((a0 + iy) & 255)).read())
+                        let ab0 = i32(p.add(usize.wrap((a0 + iy + 1) & 255)).read())
+                        let ba0 = i32(p.add(usize.wrap((b0 + iy) & 255)).read())
+                        let bb0 = i32(p.add(usize.wrap((b0 + iy + 1) & 255)).read())
+                        let t00 = [
+                            rx + ry, mrx + ry, rx + mry, mrx + mry,
+                            rx, mrx, rx, mrx,
+                            ry, mry, ry, mry,
+                            rx + ry, mry, mrx + ry, mry
+                        ]
+                        let t10 = [
+                            rx1 + ry, mrx1 + ry, rx1 + mry, mrx1 + mry,
+                            rx1, mrx1, rx1, mrx1,
+                            ry, mry, ry, mry,
+                            rx1 + ry, mry, mrx1 + ry, mry
+                        ]
+                        let t01 = [
+                            rx + ry1, mrx + ry1, rx + mry1, mrx + mry1,
+                            rx, mrx, rx, mrx,
+                            ry1, mry1, ry1, mry1,
+                            rx + ry1, mry1, mrx + ry1, mry1
+                        ]
+                        let t11 = [
+                            rx1 + ry1, mrx1 + ry1, rx1 + mry1, mrx1 + mry1,
+                            rx1, mrx1, rx1, mrx1,
+                            ry1, mry1, ry1, mry1,
+                            rx1 + ry1, mry1, mrx1 + ry1, mry1
+                        ]
+
+                        for j in 0usize..5usize {
+                            let cm = masks[row_col + j] & rmask
+                            if cm == 0u32 { continue }
+                            let iz = izs[j]
+                            let rz = rzs[j]
+                            let rz1 = rz - 1.0
+                            let vrz = f64x2.splat(rz).with(1, rz1)
+                            let fz = fzs[j]
+                            let aa = aa0 + iz
+                            let ab = ab0 + iz
+                            let ba = ba0 + iz
+                            let bb = bb0 + iz
+
+                            let l0 = usize(p.add(usize.wrap(aa & 255)).read() & 15)
+                            let r0 = usize(p.add(usize.wrap(ba & 255)).read() & 15)
+                            let l1 = usize(p.add(usize.wrap(ab & 255)).read() & 15)
+                            let r1 = usize(p.add(usize.wrap(bb & 255)).read() & 15)
+                            let l2 = usize(p.add(usize.wrap((aa + 1) & 255)).read() & 15)
+                            let r2 = usize(p.add(usize.wrap((ba + 1) & 255)).read() & 15)
+                            let l3 = usize(p.add(usize.wrap((ab + 1) & 255)).read() & 15)
+                            let r3 = usize(p.add(usize.wrap((bb + 1) & 255)).read() & 15)
+
+                            let vl02 = f64x2.splat(t00[l0]).with(1, t00[l2]) + f64x2.splat(GZ[l0]).with(1, GZ[l2]) * vrz
+                            let vr02 = f64x2.splat(t10[r0]).with(1, t10[r2]) + f64x2.splat(GZ[r0]).with(1, GZ[r2]) * vrz
+                            let e02 = vl02 + (vr02 - vl02) * vfx
+
+                            let vl13 = f64x2.splat(t01[l1]).with(1, t01[l3]) + f64x2.splat(GZ[l1]).with(1, GZ[l3]) * vrz
+                            let vr13 = f64x2.splat(t11[r1]).with(1, t11[r3]) + f64x2.splat(GZ[r1]).with(1, GZ[r3]) * vrz
+                            let e13 = vl13 + (vr13 - vl13) * vfx
+
+                            let de = e13 - e02
+                            let col_ptr = out_ptr.add((row_col + j) * 17)
+                            var ym = cm
+                            while ym != 0u32 {
+                                let y = usize.wrap(ym.trailing_zeros())
+                                ym &= ym - 1u32
+                                let fb = e02 + de * f64x2.splat(fys[y])
+                                let cell = col_ptr.add(y)
+                                cell.write(cell.read() + (fb[0] + (fb[1] - fb[0]) * fz) * gain)
+                            }
+                        }
+                    }
+                }
+            }
+            gain *= 2.0
+            sx *= 0.5
+            sy *= 0.5
+        }
+    }
+}
+
+// Single 3D sample at (x, y, 0) for forest tree density (replaces count=2 column[0]).
+pub fn perlin_3d_forest(xyz: List<f64>, perm: List<u8>, start: usize, count: usize, x: i32, y: i32) -> f64 {
+    if (start + count) * 256 > perm.len() or (start + count) * 3 > xyz.len() { panic("noise bounds") }
+    var total = 0.0
+    var gain = 1.0
+    var s = 1.0
+    unsafe {
+        let xyz_ptr = xyz.as_ptr()
+        let perm_base = perm.as_ptr()
+        for k in start..start + count {
+            let p = perm_base.add(k * 256)
+            let px = f64(x) * s + xyz_ptr.add(k * 3).read()
+            let py = f64(y) * s + xyz_ptr.add(k * 3 + 1).read()
+            let pz = xyz_ptr.add(k * 3 + 2).read()
+            let wx = i32.saturate(px)
+            let ix = if px < f64(wx) { wx - 1 } else { wx }
+            let iy = i32.saturate(py.floor())
+            let wz = i32.saturate(pz)
+            let iz = if pz < f64(wz) { wz - 1 } else { wz }
+            let rx = px - f64(ix)
+            let ry = py - f64(iy)
+            let rz = pz - f64(iz)
+            let rx1 = rx - 1.0
+            let ry1 = ry - 1.0
+            let rz1 = rz - 1.0
+            let fx = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0)
+            let fy = ry * ry * ry * (ry * (ry * 6.0 - 15.0) + 10.0)
+            let fz = rz * rz * rz * (rz * (rz * 6.0 - 15.0) + 10.0)
+            let a0 = i32(p.add(usize.wrap(ix & 255)).read())
+            let b0 = i32(p.add(usize.wrap((ix + 1) & 255)).read())
+            let aa = i32(p.add(usize.wrap((a0 + iy) & 255)).read()) + iz
+            let ab = i32(p.add(usize.wrap((a0 + iy + 1) & 255)).read()) + iz
+            let ba = i32(p.add(usize.wrap((b0 + iy) & 255)).read()) + iz
+            let bb = i32(p.add(usize.wrap((b0 + iy + 1) & 255)).read()) + iz
+
+            let l0 = usize(p.add(usize.wrap(aa & 255)).read() & 15)
+            let r0 = usize(p.add(usize.wrap(ba & 255)).read() & 15)
+            let d0l = GX[l0] * rx + GY[l0] * ry + GZ[l0] * rz
+            let d0r = GX[r0] * rx1 + GY[r0] * ry + GZ[r0] * rz
+            let e0 = d0l + (d0r - d0l) * fx
+
+            let l1 = usize(p.add(usize.wrap(ab & 255)).read() & 15)
+            let r1 = usize(p.add(usize.wrap(bb & 255)).read() & 15)
+            let d1l = GX[l1] * rx + GY[l1] * ry1 + GZ[l1] * rz
+            let d1r = GX[r1] * rx1 + GY[r1] * ry1 + GZ[r1] * rz
+            let e1 = d1l + (d1r - d1l) * fx
+
+            let l2 = usize(p.add(usize.wrap((aa + 1) & 255)).read() & 15)
+            let r2 = usize(p.add(usize.wrap((ba + 1) & 255)).read() & 15)
+            let d2l = GX[l2] * rx + GY[l2] * ry + GZ[l2] * rz1
+            let d2r = GX[r2] * rx1 + GY[r2] * ry + GZ[r2] * rz1
+            let e2 = d2l + (d2r - d2l) * fx
+
+            let l3 = usize(p.add(usize.wrap((ab + 1) & 255)).read() & 15)
+            let r3 = usize(p.add(usize.wrap((bb + 1) & 255)).read() & 15)
+            let d3l = GX[l3] * rx + GY[l3] * ry1 + GZ[l3] * rz1
+            let d3r = GX[r3] * rx1 + GY[r3] * ry1 + GZ[r3] * rz1
+            let e3 = d3l + (d3r - d3l) * fx
+
+            let front = e0 + (e1 - e0) * fy
+            let back = e2 + (e3 - e2) * fy
+            total += (front + (back - front) * fz) * gain
+            gain *= 2.0
+            s *= 0.5
+        }
+    }
+    return total
+}

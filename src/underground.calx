@@ -1,0 +1,355 @@
+module underground
+
+import caves.{wave}
+import fluids.{water, update}
+import noise.{Random}
+import region.{Entity, FLAGS, Region}
+
+const LCG_MUL: i64 = 25214903917i64
+const LCG_MASK: i64 = 0xffffffffffffi64
+
+// Exact 48-bit LCG jump-ahead constants for 2*(size+1) steps (size+1 r.fraction() calls).
+fn skip_fractions(r: mut Random, size: i32) {
+    if size == 32 {
+        r.state = (r.state * 107170780879721i64 + 23108121296634i64) & LCG_MASK
+    } else if size == 16 {
+        r.state = (r.state * 59274347311849i64 + 220812515404506i64) & LCG_MASK
+    } else if size == 8 {
+        r.state = (r.state * 31562171905705i64 + 5324043867850i64) & LCG_MASK
+    } else if size == 7 {
+        r.state = (r.state * 120681609298497i64 + 14307911880080i64) & LCG_MASK
+    } else {
+        r.state = (r.state * 127636996050457i64 + 159894566279526i64) & LCG_MASK
+    }
+}
+
+fn vein(w: mut Region, r: mut Random, x: i32, y: i32, z: i32, id: u8, size: i32, profile: [f64; 33]) {
+    if id == 82 and not water(w.get(x, y, z)) { return }
+    let replace = if id == 82 { 12u8 } else { 1u8 }
+    let angle = r.unit() * 3.1415927f32
+    let fsize = f32.nearest(size)
+    let dx = wave(angle, 0.0) * fsize / 8.0f32
+    let dz = wave(angle, 16384.0) * fsize / 8.0f32
+    // Endpoints round to floats before the sphere centers interpolate in doubles.
+    let x8 = f32.nearest(x + 8)
+    let z8 = f32.nearest(z + 8)
+    let ax = f64(x8 + dx)
+    let az = f64(z8 + dz)
+    let bx = f64(x8 - dx)
+    let bz = f64(z8 - dz)
+    let ay = f64(y + r.below(3) + 2)
+    let by = f64(y + r.below(3) + 2)
+    let dsize = f64(size)
+
+    // Fast-skip stone-replacing veins completely above the highest stone in overlapped chunks.
+    var vein_ms = 127
+    if replace == 1u8 {
+        let max_r = dsize / 16.0 + 0.51
+        let min_b = i32.saturate((ay.min(by) - max_r).floor())
+        let lo_a = i32.saturate((ax.min(bx) - max_r).floor())
+        let hi_a = i32.saturate((ax.max(bx) + max_r).floor())
+        let lo_c = i32.saturate((az.min(bz) - max_r).floor())
+        let hi_c = i32.saturate((az.max(bz) + max_r).floor())
+        let rx0 = (lo_a >> 4) - w.x0 - 1
+        let rx1 = (hi_a >> 4) - w.x0 - 1
+        let rz0 = (lo_c >> 4) - w.z0 - 1
+        let rz1 = (hi_c >> 4) - w.z0 - 1
+        if u32.wrap(rx0) < u32.wrap(w.side) and u32.wrap(rx1) < u32.wrap(w.side) and u32.wrap(rz0) < u32.wrap(w.side) and u32.wrap(rz1) < u32.wrap(w.side) {
+            var ms = 0
+            for rx in rx0..rx1 + 1 {
+                for rz in rz0..rz1 + 1 {
+                    let c_ms = w.max_stone[usize.wrap(rx * w.side + rz)]
+                    if c_ms > ms { ms = c_ms }
+                }
+            }
+            vein_ms = ms
+            if min_b > ms {
+                skip_fractions(mut r, size)
+                return
+            }
+        }
+    }
+
+    let min_x = w.x0 * 16
+    let max_x = (w.x0 + w.side + 2) * 16 - 1
+    let min_z = w.z0 * 16
+    let max_z = (w.z0 + w.side + 2) * 16 - 1
+    let ddx = bx - ax
+    let ddy = by - ay
+    let ddz = bz - az
+    let pow2 = (size & (size - 1)) == 0
+    let inv_size = if pow2 { 1.0 / dsize } else { 0.0 }
+    var v2: [f64; 8] = [0.0; 8]
+    var t2: [f64; 8] = [0.0; 8]
+    var st = r.state
+    // A vein replaces only one block type with another. Its spheres can
+    // be unioned in any order. Keep the original RNG and center arithmetic.
+    var radii: [f64; 33] = [0.0; 33]
+    var anchor = 0usize
+    let stride2 = (ddx * ddx + ddy * ddy + ddz * ddz) / (dsize * dsize)
+    for k in 0usize..usize.wrap(size + 1) {
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let hi = f64(i32.wrap(st >> 22)) * 134217728.0
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let frac = (hi + f64(i32.wrap(st >> 21))) / 9007199254740992.0
+        let width = frac * dsize / 16.0
+        let radius = (profile[k] * width + 1.0) / 2.0
+        radii[k] = radius
+        // Centers are evenly spaced. Leave a margin for rounding even at
+        // the world border. Clipping to the region preserves containment.
+        let steps = f64(i32.wrap(k - anchor))
+        let diff = radius - radii[anchor]
+        if diff * diff > steps * steps * stride2 + 0.000001 {
+            if diff < 0.0 {
+                radii[k] = 0.0
+                continue
+            }
+            radii[anchor] = 0.0
+        }
+        anchor = k
+    }
+    // Check containment from the other end as well. A large later sphere
+    // can cover several earlier ones that survived the forward scan.
+    for step in 0..size + 1 {
+        let k = usize.wrap(size - step)
+        if radii[k] == 0.0 { continue }
+        let steps = f64(i32.wrap(anchor) - i32.wrap(k))
+        let diff = radii[anchor] - radii[k]
+        if diff > 0.0 and diff * diff > steps * steps * stride2 + 0.000001 {
+            radii[k] = 0.0
+        } else {
+            anchor = k
+        }
+    }
+    for i in 0..size + 1 {
+        let radius = radii[usize.wrap(i)]
+        if radius == 0.0 { continue }
+        let fi = f64(i)
+        let px = if pow2 { ax + (ddx * fi) * inv_size } else { ax + ddx * fi / dsize }
+        let py = if pow2 { ay + (ddy * fi) * inv_size } else { ay + ddy * fi / dsize }
+        let pz = if pow2 { az + (ddz * fi) * inv_size } else { az + ddz * fi / dsize }
+        // Test block centers, with a conservative margin for rounding.
+        // The exact squared-distance checks still decide membership.
+        let extent = radius - 0.499999
+        let b0 = i32.saturate((py - extent).floor()).max(0)
+        let b1 = i32.saturate((py + extent).floor()).min(vein_ms)
+        if b0 > b1 { continue }
+        let a0 = i32.saturate((px - extent).floor()).max(min_x)
+        let a1 = i32.saturate((px + extent).floor()).min(max_x)
+        if a0 > a1 { continue }
+        let c0 = i32.saturate((pz - extent).floor()).max(min_z)
+        let c1 = i32.saturate((pz + extent).floor()).min(max_z)
+        if c0 > c1 { continue }
+        var min_v2 = 2.0
+        for b in b0..b1 + 1 {
+            let v = (f64(b) + 0.5 - py) / radius
+            let vv = v * v
+            v2[usize.wrap(b - b0)] = vv
+            if vv < min_v2 { min_v2 = vv }
+        }
+        if min_v2 >= 1.0 { continue }
+        for c in c0..c1 + 1 {
+            let t = (f64(c) + 0.5 - pz) / radius
+            t2[usize.wrap(c - c0)] = t * t
+        }
+        w.ore_sphere(a0, a1, c0, c1, b0, b1, px, radius, min_v2, v2, t2, replace, id)
+    }
+    r.state = st
+}
+
+fn lake(w: mut Region, r: mut Random, x: i32, y: i32, z: i32, fluid: u8) {
+    var base = y
+    while base > 0 and w.get(x, base, z) == 0 { base -= 1 }
+    base -= 4
+    var mask: [bool; 2048] = [false; 2048]
+    var dy2: [f64; 8] = [0.0; 8]
+    let count = r.below(4) + 4
+    for _ in 0..count {
+        let rx = r.fraction() * 3.0 + 1.5
+        let ry = r.fraction() * 2.0 + 1.0
+        let rz = r.fraction() * 3.0 + 1.5
+        let cx = r.fraction() * (14.0 - 2.0 * rx) + 1.0 + rx
+        let cy = r.fraction() * (4.0 - 2.0 * ry) + 2.0 + ry
+        let cz = r.fraction() * (14.0 - 2.0 * rz) + 1.0 + rz
+        for b in 1..7 {
+            let dy = (f64(b) - cy) / ry
+            dy2[usize.wrap(b)] = dy * dy
+        }
+        for a in 1..15 {
+            let dx = (f64(a) - cx) / rx
+            let dx2 = dx * dx
+            if dx2 >= 1.0 { continue }
+            let a_off = a * 128
+            for c in 1..15 {
+                let dz = (f64(c) - cz) / rz
+                let dz2 = dz * dz
+                if dx2 + dz2 >= 1.0 { continue }
+                let ac_off = a_off + c * 8
+                for b in 1..7 {
+                    if (dx2 + dy2[usize.wrap(b)]) + dz2 < 1.0 { mask[usize.wrap(ac_off + b)] = true }
+                }
+            }
+        }
+    }
+    // Validate the entire shell before carving. The mask has an empty outer layer.
+    var shell = List<i32>()
+    for i in 0..2048 {
+        if mask[usize.wrap(i)] { continue }
+        let adj = (i >= 128 and mask[usize.wrap(i - 128)]) or (i < 1920 and mask[usize.wrap(i + 128)]) or (i >= 8 and mask[usize.wrap(i - 8)]) or (i < 2040 and mask[usize.wrap(i + 8)]) or (i >= 1 and mask[usize.wrap(i - 1)]) or (i < 2047 and mask[usize.wrap(i + 1)])
+        if not adj { continue }
+        let id = w.get(x + (i >> 7), base + (i & 7), z + ((i >> 3) & 15))
+        if (i & 7) >= 4 {
+            if (id >= 8 and id <= 11) or id >= 210 { return }
+        } else if (FLAGS[usize(id)] & 1u8) == 0u8 and id != fluid { return }
+        if fluid == 11 { shell.push(i) }
+    }
+    for i in 0..2048 {
+        if mask[usize.wrap(i)] {
+            w.put(x + (i >> 7), base + (i & 7), z + ((i >> 3) & 15), if (i & 7) < 4 { fluid } else { 0u8 })
+        }
+    }
+    for a in 0..16 {
+        for c in 0..16 {
+            let ac = a * 128 + c * 8
+            for b_off in 4..8 {
+                if not mask[usize.wrap(ac + b_off)] { continue }
+                let b = base + b_off
+                // The initial height scan starts one block below the build ceiling.
+                if b == 127 or w.get(x + a, b - 1, z + c) != 3 { continue }
+                if w.lake_lit(x + a, b, z + c) { w.put(x + a, b - 1, z + c, 2) }
+            }
+        }
+    }
+    if fluid == 11 {
+        for i in shell {
+            if (i & 7) >= 4 and r.below(2) == 0 { continue }
+            let a = x + (i >> 7)
+            let b = base + (i & 7)
+            let c = z + ((i >> 3) & 15)
+            if (FLAGS[usize(w.get(a, b, c))] & 1u8) != 0u8 { w.put(a, b, c, 1) }
+        }
+    }
+}
+
+fn chest(r: mut Random, x: i32, y: i32, z: i32) -> Entity {
+    var slots: [(i32, i32); 27] = [(0, 0); 27]
+    // Loot rolls share the terrain stream, including the slot draw on successful rolls.
+    for _ in 0..8 {
+        var item = r.below(11)
+        if item == 7 and r.below(100) != 0 { continue }
+        if item == 8 and r.below(2) != 0 { continue }
+        if item == 9 {
+            if r.below(10) != 0 { continue }
+            if r.below(2) == 1 { item = 11 }
+        }
+        var count = 1
+        if item == 1 or (item >= 3 and item <= 5) or item == 8 { count += r.below(4) }
+        slots[usize.wrap(r.below(27))] = (item, count)
+    }
+    return Entity { x: x, y: y, z: z, mob: -1, slots: slots }
+}
+
+fn dungeon(w: mut Region, r: mut Random, x: i32, y: i32, z: i32) {
+    let rx = r.below(2) + 3
+    let rz = r.below(2) + 3
+    var doors = 0
+    for a in x - rx..x + rx + 1 {
+        let on_x = (a - x).abs() == rx
+        for c in z - rz..z + rz + 1 {
+            if (FLAGS[usize(w.get(a, y - 1, c))] & 1u8) == 0u8 or (FLAGS[usize(w.get(a, y + 4, c))] & 1u8) == 0u8 { return }
+            if on_x or (c - z).abs() == rz {
+                if w.get(a, y, c) == 0 and w.get(a, y + 1, c) == 0 { doors += 1 }
+            }
+        }
+    }
+    if doors < 1 or doors > 5 { return }
+    for a in x - rx..x + rx + 1 {
+        for row in 0..5 {
+            let b = y + 3 - row
+            for c in z - rz..z + rz + 1 {
+                let inside = (a - x).abs() < rx and (c - z).abs() < rz and b >= y
+                if inside or (FLAGS[usize(w.get(a, b - 1, c))] & 1u8) == 0u8 { update(mut w, a, b, c, 0) }
+                else if (FLAGS[usize(w.get(a, b, c))] & 1u8) != 0u8 {
+                    update(mut w, a, b, c, if b < y and r.below(4) != 0 { 48u8 } else { 4u8 })
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let a = x + r.below(rx * 2 - 1) - rx + 1
+            let c = z + r.below(rz * 2 - 1) - rz + 1
+            if w.get(a, y, c) != 0 { continue }
+            var walls = 0
+            for id in w.adjacent(a, y, c) { if (FLAGS[usize(id)] & 1u8) != 0u8 { walls += 1 } }
+            if walls == 1 {
+                update(mut w, a, y, c, 54)
+                w.add(chest(mut r, a, y, c))
+                break
+            }
+        }
+    }
+    update(mut w, x, y, z, 52)
+    w.add(Entity { x: x, y: y, z: z, mob: r.below(4), slots: [(0, 0); 27] })
+}
+
+pub struct VeinProfiles {
+    p32: [f64; 33]
+    p16: [f64; 33]
+    p8: [f64; 33]
+    p7: [f64; 33]
+    p6: [f64; 33]
+}
+
+fn make_profile(size: i32) -> [f64; 33] {
+    var profile = [0.0; 33]
+    let fsize = f32.nearest(size)
+    for i in 0..size + 1 {
+        profile[usize.wrap(i)] = f64(wave(f32.nearest(i) * 3.1415927f32 / fsize, 0.0) + 1.0f32)
+    }
+    return profile
+}
+
+pub fn vein_profiles() -> VeinProfiles {
+    return VeinProfiles {
+        p32: make_profile(32),
+        p16: make_profile(16),
+        p8: make_profile(8),
+        p7: make_profile(7),
+        p6: make_profile(6),
+    }
+}
+
+pub fn underground(w: mut Region, r: mut Random, x: i32, z: i32, profiles: VeinProfiles) {
+    if r.below(4) == 0 {
+        let a = x + r.below(16)
+        let b = r.below(128)
+        let c = z + r.below(16)
+        lake(mut w, mut r, a, b, c, 9)
+    }
+    if r.below(8) == 0 {
+        let a = x + r.below(16)
+        let bound = r.below(120) + 8
+        let b = r.below(bound)
+        let c = z + r.below(16)
+        if b < 64 or r.below(10) == 0 { lake(mut w, mut r, a, b, c, 11) }
+    }
+    for _ in 0..8 {
+        let a = x + 8 + r.below(16)
+        let b = r.below(128)
+        let c = z + 8 + r.below(16)
+        dungeon(mut w, mut r, a, b, c)
+    }
+    // Block, attempts, vertical range and vein size. Lapis sums two draws.
+    for _ in 0..10 { let a = x + r.below(16); let b = r.below(128); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 82u8, 32, profiles.p32) }
+    for _ in 0..20 { let a = x + r.below(16); let b = r.below(128); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 3u8, 32, profiles.p32) }
+    for _ in 0..10 { let a = x + r.below(16); let b = r.below(128); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 13u8, 32, profiles.p32) }
+    for _ in 0..20 { let a = x + r.below(16); let b = r.below(128); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 16u8, 16, profiles.p16) }
+    for _ in 0..20 { let a = x + r.below(16); let b = r.below(64); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 15u8, 8, profiles.p8) }
+    for _ in 0..2 { let a = x + r.below(16); let b = r.below(32); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 14u8, 8, profiles.p8) }
+    for _ in 0..8 { let a = x + r.below(16); let b = r.below(16); let c = z + r.below(16); vein(mut w, mut r, a, b, c, 73u8, 7, profiles.p7) }
+    let da = x + r.below(16); let db = r.below(16); let dc = z + r.below(16)
+    vein(mut w, mut r, da, db, dc, 56u8, 7, profiles.p7)
+    let la = x + r.below(16); let lb = r.below(16) + r.below(16); let lc = z + r.below(16)
+    vein(mut w, mut r, la, lb, lc, 21u8, 6, profiles.p6)
+}

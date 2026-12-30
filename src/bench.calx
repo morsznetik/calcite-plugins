@@ -1,0 +1,21 @@
+import std.time.{Instant}
+import terrain.{Generator}
+import population.{shared}
+pub fn main() {
+    for seed in [5i64, 57, 5, 57, -135789, 73, -24] {
+        let generator = Generator.new(seed)
+        for mode in ["base", "populated"] {
+            var sum = 0
+            let start = unsafe { Instant.now() }
+            for i in -6..6 {
+                for j in -6..6 {
+                    let data = if mode == "base" { generator.generate(i, j) } else { shared(seed, i, j).blocks }
+                    sum += i32(data[64])
+                }
+            }
+            let end = unsafe { Instant.now() }
+            let elapsed = end.nanos_since(start)
+            println("{seed} {mode} {elapsed} {sum}")
+        }
+    }
+}

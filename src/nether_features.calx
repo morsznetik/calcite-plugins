@@ -1,0 +1,144 @@
+module nether_features
+
+import noise.{Random}
+import region.{Region, Chunk, FLAGS, NETHER_QUEUE}
+import terrain.{Generator}
+import fluids.{flow, update}
+
+const LCG_MUL: i64 = 25214903917i64
+const LCG_MASK: i64 = 0xffffffffffffi64
+
+fn reject12(state: i64) -> i64 {
+    var st = state
+    while (st >> 17) >= 2147483640i64 {
+        st = (st * LCG_MUL + 11) & LCG_MASK
+    }
+    return st
+}
+
+fn glow(w: mut Region, r: mut Random, x: i32, y: i32, z: i32) {
+    if w.get(x, y, z) != 0 or w.get(x, y + 1, z) != 87 { return }
+    update(mut w, x, y, z, 89)
+    var st = r.state
+    for _ in 0..1500 {
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let a1 = i32.wrap(st >> 45)
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let a2 = i32.wrap(st >> 45)
+        let a = x + a1 - a2
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        if (st >> 17) >= 2147483640i64 { st = reject12(st) }
+        let b = y - i32.wrap(st >> 17) % 12
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let c1 = i32.wrap(st >> 45)
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let c2 = i32.wrap(st >> 45)
+        let c = z + c1 - c2
+        if not w.nether_glow_try(a, b, c) {
+            if w.get(a, b, c) == 0 {
+                var count = 0
+                for id in w.adjacent(a, b, c) { if id == 89 { count += 1 } }
+                if w.get(a, b - 1, c) == 89 { count += 1 }
+                if w.get(a, b + 1, c) == 89 { count += 1 }
+                if count == 1 { update(mut w, a, b, c, 89) }
+            }
+        }
+    }
+    r.state = st
+}
+
+fn patch(w: mut Region, r: mut Random, x: i32, y: i32, z: i32, id: u8) {
+    var st = r.state
+    for _ in 0..64 {
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let a1 = i32.wrap(st >> 45)
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let a2 = i32.wrap(st >> 45)
+        let a = x + a1 - a2
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let b1 = i32.wrap(st >> 46)
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let b2 = i32.wrap(st >> 46)
+        let b = y + b1 - b2
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let c1 = i32.wrap(st >> 45)
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        let c2 = i32.wrap(st >> 45)
+        let c = z + c1 - c2
+        let (at, under) = w.get_pair(a, b, c)
+        if at == 0u8 {
+            // fire wakes adjacent lava, mushroom placement is silent
+            if id == 51u8 {
+                if under == 87u8 { update(mut w, a, b, c, id) }
+            } else if (FLAGS[usize(under)] & 1u8) != 0u8 {
+                w.put(a, b, c, id)
+            }
+        }
+    }
+    r.state = st
+}
+
+fn decorate(w: mut Region, r: mut Random, x: i32, z: i32) {
+    for _ in 0..8 {
+        let a = x + r.below(16)
+        let b = r.below(120) + 4
+        let c = z + r.below(16)
+        if w.get(a, b + 1, c) != 87 { continue }
+        let old = w.get(a, b, c)
+        if old != 0 and old != 87 { continue }
+        var stone = 0
+        var air = 0
+        for id in w.adjacent(a, b, c) {
+            if id == 87 { stone += 1 }
+            if id == 0 { air += 1 }
+        }
+        if w.get(a, b - 1, c) == 87 { stone += 1 }
+        if w.get(a, b - 1, c) == 0 { air += 1 }
+        if stone == 4 and air == 1 { flow(mut w, a, b, c, 11) }
+    }
+    let limit = r.below(10) + 1
+    let fires = r.below(limit) + 1
+    for _ in 0..fires {
+        let a = x + r.below(16)
+        let b = r.below(120) + 4
+        let c = z + r.below(16)
+        patch(mut w, mut r, a, b, c, 51)
+    }
+    let bound = r.below(10) + 1
+    let clusters = r.below(bound)
+    for i in 0..clusters + 10 {
+        let a = x + r.below(16)
+        let b = if i < clusters { r.below(120) + 4 } else { r.below(128) }
+        let c = z + r.below(16)
+        glow(mut w, mut r, a, b, c)
+    }
+    for id in [39u8, 40u8] {
+        _ = r.below(1)
+        let a = x + r.below(16)
+        let b = r.below(128)
+        let c = z + r.below(16)
+        patch(mut w, mut r, a, b, c, id)
+    }
+}
+
+pub fn generated(seed: i64, x: i32, z: i32) -> Chunk {
+    // Nether decoration continues the surface RNG of the last loaded chunk.
+    // A one-byte cache key can never be an Overworld population plan.
+    let plan: List<u8> = [4u8]
+    if let hit = Region.cached_result(seed, x, z, plan) { return hit }
+    var r = Random.new(seed)
+    let g = Generator.new(seed)
+    let token = Region.begin(seed, x & -4, z & -4, NETHER_QUEUE)
+    if token < 0 {
+        Region.help_nether(-token - 1, g, x & -4, z & -4)
+        if let hit = Region.cached_result(seed, x, z, plan) { return hit }
+    }
+    let slot = if token > 0 { token - 1 } else { -1 }
+    var w = Region.nether_region(g, x, z, mut r, slot)
+    for a in w.x0 + 1..w.x0 + w.side {
+        for c in w.z0 + 1..w.z0 + w.side { decorate(mut w, mut r, a * 16 + 8, c * 16 + 8) }
+    }
+    w.publish(plan)
+    Region.finish(slot)
+    return w.center()
+}

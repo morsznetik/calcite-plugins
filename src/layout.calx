@@ -1,0 +1,8 @@
+module layout
+
+// Default offered to worlds without a saved population plan. The first published chunk of the
+// reference window fixes the phase of the entire grid, for every seed.
+// Changing the phase in an existing world can create seams.
+pub const GRID_X: i32 = 13
+pub const GRID_Z: i32 = -25
+pub const WIDTH: i32 = 6

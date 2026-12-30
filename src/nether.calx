@@ -1,0 +1,318 @@
+module nether
+
+import noise.{Random, mix, perlin_3d_5x5x17, perlin_3d_xz16, perlin_2d_16x16}
+import terrain.{Generator, stone_nether, density_masks}
+import caves.{carve}
+import std.java.math.{cos}
+
+const LCG_MUL: i64 = 25214903917i64
+const LCG_MASK: i64 = 0xffffffffffffi64
+const LCG_A1: i64 = 25214903917i64
+const LCG_C1: i64 = 11i64
+const LCG_A2: i64 = 205749139540585i64
+const LCG_C2: i64 = 277363943098i64
+const LCG_A3: i64 = 233752471717045i64
+const LCG_C3: i64 = 11718085204285i64
+const LCG_A4: i64 = 55986898099985i64
+const LCG_C4: i64 = 49720483695876i64
+const LCG_A5: i64 = 120950523281469i64
+const LCG_C5: i64 = 102626409374399i64
+const LCG_A6: i64 = 76790647859193i64
+const LCG_C6: i64 = 25707281917278i64
+const LCG_A7: i64 = 61282721086213i64
+const LCG_C7: i64 = 25979478236433i64
+const LCG_A8: i64 = 128954768138017i64
+const LCG_C8: i64 = 137139456763464i64
+
+fn rock(g: Generator, x: i32, z: i32) -> List<u8> {
+    // Outside the Far Lands (no i32 Perlin coordinate saturation), |value/512| < 256 while
+    // bias(0) = -638 and bias(1) = -269.11, so y == 0 and y == 1 are mathematically > 0 and
+    // iy == 0 (y = 0..7) is guaranteed solid netherrack. Keep full y = 0..16 in the Far Lands.
+    let near = x >= -780000 and x <= 780000 and z >= -780000 and z <= 780000
+    let y_mask = if near { 0x1fffeu32 } else { 0x1ffffu32 }
+    let masks = [y_mask; 25]
+    var low = [0.0; 425]
+    var high = [0.0; 425]
+    var blend = [0.0; 425]
+    perlin_3d_5x5x17(g.xyz, g.perm, 32, 8, x * 4, z * 4, 684.412 / 80.0, 2053.236 / 60.0, masks, mut blend)
+    var low_masks = [0u32; 25]
+    var high_masks = [0u32; 25]
+    density_masks(blend, mut low_masks, mut high_masks)
+    if near {
+        for col in 0usize..25usize {
+            low_masks[col] &= 0x1fffeu32
+            high_masks[col] &= 0x1fffeu32
+        }
+    }
+    perlin_3d_5x5x17(g.xyz, g.perm, 0, 16, x * 4, z * 4, 684.412, 2053.236, low_masks, mut low)
+    perlin_3d_5x5x17(g.xyz, g.perm, 16, 16, x * 4, z * 4, 684.412, 2053.236, high_masks, mut high)
+    // a symmetric density bias closes the cavern at the roof and floor
+    let y_start = if near { 1 } else { 0 }
+    for y in y_start..17 {
+        let edge = f64((4 - y.min(16 - y)).max(0))
+        let bias = cos(f64(y) * 3.141592653589793 * 6.0 / 17.0) * 2.0 - edge * edge * edge * 10.0
+        if y > 13 {
+            let fade = f64(y - 13) / 3.0
+            for col in 0..25 {
+                let i = usize.wrap(col * 17 + y)
+                let t = (blend[i] / 10.0 + 1.0) * 0.5
+                let value = if t < 0.0 { low[i] } else if t > 1.0 { high[i] } else { mix(low[i], high[i], t) }
+                let n = value / 512.0 - bias
+                blend[i] = mix(n, -10.0, fade)
+            }
+        } else {
+            for col in 0..25 {
+                let i = usize.wrap(col * 17 + y)
+                let t = (blend[i] / 10.0 + 1.0) * 0.5
+                let value = if t < 0.0 { low[i] } else if t > 1.0 { high[i] } else { mix(low[i], high[i], t) }
+                blend[i] = value / 512.0 - bias
+            }
+        }
+    }
+    return stone_nether(blend, near)
+}
+
+fn reject5(state: i64) -> i64 {
+    var st = state
+    while (st >> 17) >= 2147483645i64 {
+        st = (st * LCG_MUL + 11) & LCG_MASK
+    }
+    return st
+}
+
+fn advance5(state: i64, count: i32) -> i64 {
+    var st = state
+    for _ in 0..count {
+        st = (st * LCG_MUL + 11) & LCG_MASK
+        if (st >> 17) >= 2147483645i64 { st = reject5(st) }
+    }
+    return st
+}
+
+// Advance Java Random state by exactly 236 nextInt(5) draws (29 * 8 + 4).
+// Keeps code compact for L1i while computing 8 independent LCG states in parallel.
+fn skip236(state: i64) -> i64 {
+    var st = state
+    var blocks = 29
+    while blocks > 0 {
+        let s1 = (st * LCG_A1 + LCG_C1) & LCG_MASK
+        let s2 = (st * LCG_A2 + LCG_C2) & LCG_MASK
+        let s3 = (st * LCG_A3 + LCG_C3) & LCG_MASK
+        let s4 = (st * LCG_A4 + LCG_C4) & LCG_MASK
+        let s5 = (st * LCG_A5 + LCG_C5) & LCG_MASK
+        let s6 = (st * LCG_A6 + LCG_C6) & LCG_MASK
+        let s7 = (st * LCG_A7 + LCG_C7) & LCG_MASK
+        let s8 = (st * LCG_A8 + LCG_C8) & LCG_MASK
+        let j0 = ((s1 >> 17) + 3) | ((s2 >> 17) + 3) | ((s3 >> 17) + 3) | ((s4 >> 17) + 3)
+        let j1 = ((s5 >> 17) + 3) | ((s6 >> 17) + 3) | ((s7 >> 17) + 3) | ((s8 >> 17) + 3)
+        if ((j0 | j1) & 0x80000000i64) != 0i64 {
+            return advance5(st, blocks * 8 + 4)
+        }
+        st = s8
+        blocks -= 1
+    }
+    let r1 = (st * LCG_A1 + LCG_C1) & LCG_MASK
+    let r2 = (st * LCG_A2 + LCG_C2) & LCG_MASK
+    let r3 = (st * LCG_A3 + LCG_C3) & LCG_MASK
+    let r4 = (st * LCG_A4 + LCG_C4) & LCG_MASK
+    let rej = (((r1 >> 17) + 3) | ((r2 >> 17) + 3) | ((r3 >> 17) + 3) | ((r4 >> 17) + 3)) & 0x80000000i64
+    return if rej == 0i64 { r4 } else { advance5(st, 4) }
+}
+
+fn surface(g: Generator, x: i32, z: i32, blocks: mut List<u8>, r: mut Random) {
+    var sand = [0.0; 256]
+    var gravel = [0.0; 256]
+    var depth = [0.0; 256]
+    perlin_3d_xz16(g.xyz, g.perm, 40, 4, x * 16, z * 16, 0.03125, mut sand)
+    perlin_2d_16x16(g.xyz, g.perm, 40, 4, x * 16, z * 16, 0.03125, mut gravel)
+    perlin_3d_xz16(g.xyz, g.perm, 44, 4, x * 16, z * 16, 0.0625, mut depth)
+    if blocks.len() < 32768 { panic("blocks len") }
+    var st = r.state
+    unsafe {
+        let bptr = blocks.as_mut_ptr()
+        for c in 0..16 {
+            for a in 0..16 {
+                let col = usize.wrap(a * 16 + c)
+                // Three inlined parallel r.fraction() draws.
+                let fs1 = (st * LCG_A1 + LCG_C1) & LCG_MASK
+                let fs2 = (st * LCG_A2 + LCG_C2) & LCG_MASK
+                let fs3 = (st * LCG_A3 + LCG_C3) & LCG_MASK
+                let fs4 = (st * LCG_A4 + LCG_C4) & LCG_MASK
+                let fs5 = (st * LCG_A5 + LCG_C5) & LCG_MASK
+                let fs6 = (st * LCG_A6 + LCG_C6) & LCG_MASK
+                st = fs6
+                let f0 = (f64(i32.wrap(fs1 >> 22)) * 134217728.0 + f64(i32.wrap(fs2 >> 21))) / 9007199254740992.0
+                let f1 = (f64(i32.wrap(fs3 >> 22)) * 134217728.0 + f64(i32.wrap(fs4 >> 21))) / 9007199254740992.0
+                let f2 = (f64(i32.wrap(fs5 >> 22)) * 134217728.0 + f64(i32.wrap(fs6 >> 21))) / 9007199254740992.0
+
+                let soul = sand[col] + f0 * 0.2 > 0.0
+                let stones = gravel[col] + f1 * 0.2 > 0.0
+                let thickness = i32.saturate(depth[col] / 3.0 + 3.0 + f2 * 0.25)
+                var left = -1
+                var top = 87u8
+                var fill = 87u8
+                let cptr = bptr.add(col * 128)
+
+                // Roof bedrock band (j = 0..5, y = 127..123).
+                var jr = 0
+                while jr < 5 {
+                    let y = 127 - jr
+                    let cell = cptr.add(usize.wrap(y))
+                    st = (st * LCG_MUL + 11) & LCG_MASK
+                    if (st >> 17) >= 2147483645i64 { st = reject5(st) }
+                    if jr <= i32.wrap(st >> 17) % 5 {
+                        cell.write(7u8)
+                    } else {
+                        st = (st * LCG_MUL + 11) & LCG_MASK
+                        if (st >> 17) >= 2147483645i64 { st = reject5(st) }
+                        let blk = cell.read()
+                        if blk == 0u8 {
+                            left = -1
+                        } else if blk == 87u8 {
+                            if left == -1 {
+                                if thickness <= 0 { top = 0u8; fill = 87u8 }
+                                left = thickness
+                                cell.write(top)
+                            } else if left > 0 {
+                                left -= 1
+                                cell.write(fill)
+                            }
+                        }
+                    }
+                    jr += 1
+                }
+
+                // Middle band (j = 5..123, y = 122..5): advance 236 nextInt(5) draws in parallel,
+                // then scan blocks downward with compact 8-byte fast skips for air / lava / finished netherrack.
+                st = skip236(st)
+
+                // Upper band (y = 122..66)
+                var y = 122
+                while y >= 66 {
+                    if (y & 7) == 7 and y >= 79 {
+                        let w = u8x16.load(cptr.add(usize.wrap(y - 7))).bitcast<u64x2>()[0]
+                        if w == 0u64 {
+                            left = -1
+                            y -= 8
+                            continue
+                        }
+                        if left == 0 and w == 0x5757575757575757u64 {
+                            y -= 8
+                            continue
+                        }
+                    }
+                    let cell = cptr.add(usize.wrap(y))
+                    let blk = cell.read()
+                    if blk == 0u8 {
+                        left = -1
+                    } else if blk == 87u8 {
+                        if left == -1 {
+                            if thickness <= 0 { top = 0u8; fill = 87u8 }
+                            left = thickness
+                            cell.write(top)
+                        } else if left > 0 {
+                            left -= 1
+                            cell.write(fill)
+                        }
+                    }
+                    y -= 1
+                }
+
+                // Transition band (y = 65..60)
+                while y >= 60 {
+                    let cell = cptr.add(usize.wrap(y))
+                    let blk = cell.read()
+                    if blk == 0u8 {
+                        left = -1
+                    } else if blk == 87u8 {
+                        if left == -1 {
+                            if thickness <= 0 {
+                                top = 0u8
+                                fill = 87u8
+                            } else {
+                                top = if soul { 88u8 } else if stones { 13u8 } else { 87u8 }
+                                fill = if soul { 88u8 } else { 87u8 }
+                            }
+                            if y < 64 and top == 0u8 { top = 11u8 }
+                            left = thickness
+                            cell.write(if y >= 63 { top } else { fill })
+                        } else if left > 0 {
+                            left -= 1
+                            cell.write(fill)
+                        }
+                    }
+                    y -= 1
+                }
+
+                // Lower band (y = 59..5)
+                while y >= 5 {
+                    if (y & 7) == 7 and y >= 15 {
+                        let w = u8x16.load(cptr.add(usize.wrap(y - 7))).bitcast<u64x2>()[0]
+                        if w == 0u64 {
+                            left = -1
+                            y -= 8
+                            continue
+                        }
+                        if w == 0x0b0b0b0b0b0b0b0bu64 or (left == 0 and w == 0x5757575757575757u64) {
+                            y -= 8
+                            continue
+                        }
+                    }
+                    let cell = cptr.add(usize.wrap(y))
+                    let blk = cell.read()
+                    if blk == 0u8 {
+                        left = -1
+                    } else if blk == 87u8 {
+                        if left == -1 {
+                            if thickness <= 0 { top = 0u8; fill = 87u8 }
+                            if top == 0u8 { top = 11u8 }
+                            left = thickness
+                            cell.write(fill)
+                        } else if left > 0 {
+                            left -= 1
+                            cell.write(fill)
+                        }
+                    }
+                    y -= 1
+                }
+
+                // Floor bedrock band (y = 4..0).
+                while y >= 0 {
+                    st = (st * LCG_MUL + 11) & LCG_MASK
+                    if (st >> 17) >= 2147483645i64 { st = reject5(st) }
+                    st = (st * LCG_MUL + 11) & LCG_MASK
+                    if (st >> 17) >= 2147483645i64 { st = reject5(st) }
+                    let cell = cptr.add(usize.wrap(y))
+                    if y <= i32.wrap(st >> 17) % 5 {
+                        cell.write(7u8)
+                    } else {
+                        let blk = cell.read()
+                        if blk == 0u8 {
+                            left = -1
+                        } else if blk == 87u8 {
+                            if left == -1 {
+                                if thickness <= 0 { top = 0u8; fill = 87u8 }
+                                if top == 0u8 { top = 11u8 }
+                                left = thickness
+                                cell.write(fill)
+                            } else if left > 0 {
+                                left -= 1
+                                cell.write(fill)
+                            }
+                        }
+                    }
+                    y -= 1
+                }
+            }
+        }
+    }
+    r.state = st
+}
+
+pub fn nether_base(g: Generator, x: i32, z: i32, r: mut Random) -> List<u8> {
+    var blocks = rock(g, x, z)
+    r.state = Random.new(i64(x) * 341873128712i64 + i64(z) * 132897987541i64).state
+    surface(g, x, z, mut blocks, mut r)
+    carve(mut blocks, g.seed, x, z, true)
+    return blocks
+}

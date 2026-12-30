@@ -1,0 +1,10 @@
+[package]
+name = "beta173"
+version = "0.11.2"
+allow_unsafe_modules = ["calcite.abi", "noise", "terrain", "caves", "region", "beta173", "bench", "nether", "nether_features"]
+
+[dependencies]
+calcite = { path = "../sdk" }
+
+[c]
+sources = ["cache.c"]

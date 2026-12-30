@@ -1,0 +1,528 @@
+module caves
+
+import noise.{Random}
+import std.java.math.{sin}
+
+const PI: f32 = 3.1415927f32
+const LCG_MUL: i64 = 25214903917i64
+const LCG_MASK: i64 = 0xffffffffffffi64
+const INV_24: f32 = 1.0f32 / 16777216.0f32
+const LCG_A1: i64 = 25214903917i64
+const LCG_C1: i64 = 11i64
+const LCG_A2: i64 = 205749139540585i64
+const LCG_C2: i64 = 277363943098i64
+const LCG_A3: i64 = 233752471717045i64
+const LCG_C3: i64 = 11718085204285i64
+const LCG_A4: i64 = 55986898099985i64
+const LCG_C4: i64 = 49720483695876i64
+const LCG_A5: i64 = 120950523281469i64
+const LCG_C5: i64 = 102626409374399i64
+const LCG_A6: i64 = 76790647859193i64
+const LCG_C6: i64 = 25707281917278i64
+const LCG_A7: i64 = 61282721086213i64
+const LCG_C7: i64 = 25979478236433i64
+
+extern "C" {
+    fn beta_sin_ptr() -> *const f32
+    fn beta_sin_fill(qtr: *const f32, pi_val: f32) -> *const f32
+}
+
+unsafe fn ensure_sin_table() -> *const f32 {
+    unsafe {
+        let p = beta_sin_ptr()
+        if not p.is_null() { return p }
+        var qtr: [f32; 16385] = [0.0f32; 16385]
+        let step = 3.141592653589793 * 2.0 / 65536.0
+        for i in 0..16385 {
+            qtr[usize.wrap(i)] = f32.nearest(sin(f64(i) * step))
+        }
+        let pi_val = f32.nearest(sin(32768.0 * step))
+        return beta_sin_fill(qtr.as_ptr(), pi_val)
+    }
+}
+
+// Beta indexes a 65536-entry sine table by truncating the scaled angle.
+pub fn wave(angle: f32, phase: f32) -> f32 {
+    let index = i32.saturate(angle * 10430.378f32 + phase) & 65535
+    unsafe {
+        let tbl = ensure_sin_table()
+        if not tbl.is_null() {
+            return tbl.add(usize.wrap(index)).read()
+        }
+    }
+    return f32.nearest(sin(f64(index) * 3.141592653589793 * 2.0 / 65536.0))
+}
+
+struct Center {
+    x: f64
+    y: f64
+    z: f64
+}
+
+fn cut_nether(blocks: mut List<u8>, p: Center, radius: f64, height: f64) -> bool {
+    let x0 = (i32.saturate((p.x - radius).floor()) - 1).max(0)
+    let x1 = (i32.saturate((p.x + radius).floor()) + 1).min(16)
+    let z0 = (i32.saturate((p.z - radius).floor()) - 1).max(0)
+    let z1 = (i32.saturate((p.z + radius).floor()) + 1).min(16)
+    if x0 >= x1 or z0 >= z1 { return true }
+    let bottom = (i32.saturate((p.y - height).floor()) - 1).max(1)
+    let top = (i32.saturate((p.y + height).floor()) + 1).min(120)
+    if blocks.len() < 32768 { panic("blocks len") }
+    unsafe {
+        let bptr = blocks.as_mut_ptr()
+        // In Nether base terrain, lava (11) can only exist at y <= 63.
+        let y_lo = bottom - 1
+        let y_hi = top + 2
+        if y_lo < 64 and y_lo < y_hi {
+            let hi = y_hi.min(64)
+            let y_top = top + 1
+            let lava_vec = u8x16.splat(11u8)
+            for x in x0..x1 {
+                let x_side = x == x0 or x == x1 - 1
+                for z in z0..z1 {
+                    let col = bptr.add(usize.wrap((x * 16 + z) * 128))
+                    if x_side or z == z0 or z == z1 - 1 {
+                        var base = y_lo & -16
+                        while base < hi {
+                            let m = u8x16.load(col.add(usize.wrap(base))).eq(lava_vec).bitcast<u64x2>()
+                            if (m[0] | m[1]) != 0u64 {
+                                let lo_y = y_lo.max(base)
+                                let hi_y = hi.min(base + 16)
+                                for y in lo_y..hi_y {
+                                    if col.add(usize.wrap(y)).read() == 11u8 { return false }
+                                }
+                            }
+                            base += 16
+                        }
+                    } else {
+                        if col.add(usize.wrap(y_lo)).read() == 11u8 { return false }
+                        if y_top < 64 and col.add(usize.wrap(y_top)).read() == 11u8 { return false }
+                    }
+                }
+            }
+        }
+        if bottom >= top { return true }
+        let rows = top - bottom
+        var ys: [i32; 128] = [0; 128]
+        var dy2s: [f64; 128] = [0.0; 128]
+        var ny = 0usize
+        var min_dy2 = 2.0
+        for row in 0..rows {
+            let y = top - row
+            let dy = (f64(y) - 0.5 - p.y) / height
+            if dy > -0.7 {
+                let d2 = dy * dy
+                if d2 < 1.0 {
+                    ys[ny] = y
+                    dy2s[ny] = d2
+                    if d2 < min_dy2 { min_dy2 = d2 }
+                    ny += 1
+                }
+            }
+        }
+        if ny == 0 { return true }
+        for x in x0..x1 {
+            let dx = (f64(x) + 0.5 - p.x) / radius
+            let dx2 = dx * dx
+            let dx2_min = dx2 + min_dy2
+            if dx2_min >= 1.0 { continue }
+            for z in z0..z1 {
+                let dz = (f64(z) + 0.5 - p.z) / radius
+                let dz2 = dz * dz
+                if dx2_min + dz2 >= 1.0 { continue }
+                let col = bptr.add(usize.wrap((x * 16 + z) * 128))
+                for k in 0usize..ny {
+                    if (dx2 + dy2s[k]) + dz2 < 1.0 {
+                        let cell = col.add(usize.wrap(ys[k]))
+                        if cell.read() == 87u8 { cell.write(0u8) }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn cut(blocks: mut List<u8>, p: Center, radius: f64, height: f64, nether: bool) -> bool {
+    if nether { return cut_nether(mut blocks, p, radius, height) }
+    let x0 = (i32.saturate((p.x - radius).floor()) - 1).max(0)
+    let x1 = (i32.saturate((p.x + radius).floor()) + 1).min(16)
+    let z0 = (i32.saturate((p.z - radius).floor()) - 1).max(0)
+    let z1 = (i32.saturate((p.z + radius).floor()) + 1).min(16)
+    if x0 >= x1 or z0 >= z1 { return true }
+    let bottom = (i32.saturate((p.y - height).floor()) - 1).max(1)
+    let top = (i32.saturate((p.y + height).floor()) + 1).min(120)
+    if blocks.len() < 32768 { panic("blocks len") }
+    unsafe {
+        let bptr = blocks.as_mut_ptr()
+        // the shell protects the dimension's ocean from cave openings
+        let ocean = 9u8
+        let y_lo = bottom - 1
+        let y_hi = top + 2
+        if y_lo < y_hi {
+            let y_top = top + 1
+            for x in x0..x1 {
+                let x_side = x == x0 or x == x1 - 1
+                for z in z0..z1 {
+                    let col = bptr.add(usize.wrap((x * 16 + z) * 128))
+                    if x_side or z == z0 or z == z1 - 1 {
+                        for y in y_lo..y_hi {
+                            if col.add(usize.wrap(y)).read() == ocean { return false }
+                        }
+                    } else {
+                        if col.add(usize.wrap(y_lo)).read() == ocean or col.add(usize.wrap(y_top)).read() == ocean { return false }
+                    }
+                }
+            }
+        }
+        if bottom >= top { return true }
+        // Precompute valid Y rows and their exact dy*dy once per sphere.
+        let rows = top - bottom
+        var ys: [i32; 128] = [0; 128]
+        var dy2s: [f64; 128] = [0.0; 128]
+        var ny = 0usize
+        for row in 0..rows {
+            let y = top - row
+            let dy = (f64(y) - 0.5 - p.y) / height
+            if dy > -0.7 {
+                let d2 = dy * dy
+                if d2 < 1.0 {
+                    ys[ny] = y
+                    dy2s[ny] = d2
+                    ny += 1
+                }
+            }
+        }
+        if ny == 0 { return true }
+        for x in x0..x1 {
+            let dx = (f64(x) + 0.5 - p.x) / radius
+            let dx2 = dx * dx
+            if dx2 >= 1.0 { continue }
+            for z in z0..z1 {
+                let dz = (f64(z) + 0.5 - p.z) / radius
+                let dz2 = dz * dz
+                if dx2 + dz2 >= 1.0 { continue }
+                var grass = false
+                let col = bptr.add(usize.wrap((x * 16 + z) * 128))
+                for k in 0usize..ny {
+                    if (dx2 + dy2s[k]) + dz2 >= 1.0 { continue }
+                    let y = ys[k]
+                    let cell = col.add(usize.wrap(y))
+                    let old = cell.read()
+                    if old == 2u8 { grass = true }
+                    if old >= 1u8 and old <= 3u8 {
+                        if y <= 10 {
+                            cell.write(10u8)
+                        } else {
+                            cell.write(0u8)
+                            let below = col.add(usize.wrap(y - 1))
+                            if grass and below.read() == 3u8 { below.write(2u8) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+struct Origin {
+    x: f64
+    z: f64
+}
+
+unsafe fn tunnel_nether(blocks: mut List<u8>, tbl: *const f32, origin: Origin, source: mut Random, start: Center, size: f32, heading: f32, slope: f32, from: i32, length: i32) {
+    unsafe {
+        var r = Random.new(source.long())
+        let end = if length == 0 { 112 - r.below(28) } else { length }
+        let room = from < 0
+        let first = if room { end / 2 } else { from }
+        let fork = r.below(end / 2) + end / 4
+        let damping = if r.below(6) == 0 { 0.92f32 } else { 0.7f32 }
+        var p = start
+        var yaw = heading
+        var pitch = slope
+        var turn = 0.0f32
+        var tilt = 0.0f32
+        let reach = f64(size + 2.0f32 + 16.0f32)
+        let reach2 = reach * reach
+        let max_limit = 16.0 + (1.5 + f64(size)) * 2.0
+        let half_height = room or from == 0
+        let end_f = f32.nearest(end)
+        var st = r.state
+        for step in first..end {
+            let ps = pitch * 10430.378f32
+            let ys = yaw * 10430.378f32
+            let h_idx = usize.wrap(i32.saturate(ps + 16384.0f32) & 65535)
+            let py_idx = usize.wrap(i32.saturate(ps) & 65535)
+            let yc_idx = usize.wrap(i32.saturate(ys + 16384.0f32) & 65535)
+            let ys_idx = usize.wrap(i32.saturate(ys) & 65535)
+            let horizontal = tbl.add(h_idx).read()
+            p.x += f64(tbl.add(yc_idx).read() * horizontal)
+            p.y += f64(tbl.add(py_idx).read())
+            p.z += f64(tbl.add(ys_idx).read() * horizontal)
+            pitch = pitch * damping + tilt * 0.1f32
+            yaw += turn * 0.1f32
+            // Compute 6 (and 7th for non-room) LCG states in parallel to break serial multiply latency.
+            let s1 = (st * LCG_A1 + LCG_C1) & LCG_MASK
+            let s2 = (st * LCG_A2 + LCG_C2) & LCG_MASK
+            let s3 = (st * LCG_A3 + LCG_C3) & LCG_MASK
+            let s4 = (st * LCG_A4 + LCG_C4) & LCG_MASK
+            let s5 = (st * LCG_A5 + LCG_C5) & LCG_MASK
+            let s6 = (st * LCG_A6 + LCG_C6) & LCG_MASK
+            let s7 = (st * LCG_A7 + LCG_C7) & LCG_MASK
+            let u1 = f32.nearest(i32.wrap(s1 >> 24)) * INV_24
+            let u2 = f32.nearest(i32.wrap(s2 >> 24)) * INV_24
+            let u3 = f32.nearest(i32.wrap(s3 >> 24)) * INV_24
+            tilt = tilt * 0.9f32 + ((u1 - u2) * u3) * 2.0f32
+            let u4 = f32.nearest(i32.wrap(s4 >> 24)) * INV_24
+            let u5 = f32.nearest(i32.wrap(s5 >> 24)) * INV_24
+            let u6 = f32.nearest(i32.wrap(s6 >> 24)) * INV_24
+            turn = turn * 0.75f32 + ((u4 - u5) * u6) * 4.0f32
+            if not room and step == fork and size > 1.0f32 {
+                let w1 = f32.nearest(i32.wrap(s7 >> 24)) * INV_24 * 0.5f32 + 0.5f32
+                tunnel_nether(mut blocks, tbl, origin, mut source, p, w1, yaw - PI / 2.0f32, pitch / 3.0f32, step, end)
+                let s8 = (s7 * LCG_A1 + LCG_C1) & LCG_MASK
+                let w2 = f32.nearest(i32.wrap(s8 >> 24)) * INV_24 * 0.5f32 + 0.5f32
+                tunnel_nether(mut blocks, tbl, origin, mut source, p, w2, yaw + PI / 2.0f32, pitch / 3.0f32, step, end)
+                return
+            }
+            if not room {
+                st = s7
+                if (s7 >> 46) == 0 { continue }
+            } else {
+                st = s6
+            }
+            let lx = p.x - origin.x
+            let lz = p.z - origin.z
+            let dx = lx - 8.0
+            let dz = lz - 8.0
+            let distance = f64(end - step)
+            if dx * dx + dz * dz - distance * distance > reach2 { return }
+            if dx.abs() > max_limit or dz.abs() > max_limit { continue }
+            let r_idx = usize.wrap(i32.saturate(f32.nearest(step) * PI / end_f * 10430.378f32) & 65535)
+            let radius = 1.5 + f64(tbl.add(r_idx).read() * size)
+            let limit = 16.0 + radius * 2.0
+            if dx.abs() > limit or dz.abs() > limit { continue }
+            if lx + radius < -1.0 or lx - radius >= 17.0 or lz + radius < -1.0 or lz - radius >= 17.0 {
+                if room { return }
+                continue
+            }
+            let local = Center { x: lx, y: p.y, z: lz }
+            let height = if half_height { radius / 2.0 } else { radius }
+            if cut_nether(mut blocks, local, radius, height) and room { return }
+        }
+    }
+}
+
+unsafe fn tunnel(blocks: mut List<u8>, tbl: *const f32, origin: Origin, source: mut Random, start: Center, size: f32, heading: f32, slope: f32, from: i32, length: i32) {
+    unsafe {
+        // Branches draw their seed from the system, while motion uses a private stream.
+        var r = Random.new(source.long())
+        let end = if length == 0 { 112 - r.below(28) } else { length }
+        let room = from < 0
+        let first = if room { end / 2 } else { from }
+        let fork = r.below(end / 2) + end / 4
+        let damping = if r.below(6) == 0 { 0.92f32 } else { 0.7f32 }
+        var p = start
+        var yaw = heading
+        var pitch = slope
+        var turn = 0.0f32
+        var tilt = 0.0f32
+        let reach = f64(size + 2.0f32 + 16.0f32)
+        let reach2 = reach * reach
+        var st = r.state
+        for step in first..end {
+            let h_idx = usize.wrap(i32.saturate(pitch * 10430.378f32 + 16384.0f32) & 65535)
+            let py_idx = usize.wrap(i32.saturate(pitch * 10430.378f32) & 65535)
+            let yc_idx = usize.wrap(i32.saturate(yaw * 10430.378f32 + 16384.0f32) & 65535)
+            let ys_idx = usize.wrap(i32.saturate(yaw * 10430.378f32) & 65535)
+            let horizontal = tbl.add(h_idx).read()
+            p.x += f64(tbl.add(yc_idx).read() * horizontal)
+            p.y += f64(tbl.add(py_idx).read())
+            p.z += f64(tbl.add(ys_idx).read() * horizontal)
+            pitch = pitch * damping + tilt * 0.1f32
+            yaw += turn * 0.1f32
+            // Inline drift(r) * 2.0 and drift(r) * 4.0 to avoid 14 fuel-checked calls per step.
+            st = (st * LCG_MUL + 11) & LCG_MASK
+            let u1 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32
+            st = (st * LCG_MUL + 11) & LCG_MASK
+            let u2 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32
+            st = (st * LCG_MUL + 11) & LCG_MASK
+            let u3 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32
+            tilt = tilt * 0.9f32 + ((u1 - u2) * u3) * 2.0f32
+            st = (st * LCG_MUL + 11) & LCG_MASK
+            let u4 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32
+            st = (st * LCG_MUL + 11) & LCG_MASK
+            let u5 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32
+            st = (st * LCG_MUL + 11) & LCG_MASK
+            let u6 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32
+            turn = turn * 0.75f32 + ((u4 - u5) * u6) * 4.0f32
+            if not room and step == fork and size > 1.0f32 {
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let w1 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32 * 0.5f32 + 0.5f32
+                tunnel(mut blocks, tbl, origin, mut source, p, w1, yaw - PI / 2.0f32, pitch / 3.0f32, step, end)
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                let w2 = f32.nearest(i32.wrap(st >> 24)) / 16777216.0f32 * 0.5f32 + 0.5f32
+                tunnel(mut blocks, tbl, origin, mut source, p, w2, yaw + PI / 2.0f32, pitch / 3.0f32, step, end)
+                return
+            }
+            if not room {
+                st = (st * LCG_MUL + 11) & LCG_MASK
+                if (st >> 46) == 0 { continue }
+            }
+            // Accumulate motion in world coordinates so distant chunks round the same way.
+            let lx = p.x - origin.x
+            let lz = p.z - origin.z
+            let dx = lx - 8.0
+            let dz = lz - 8.0
+            let distance = f64(end - step)
+            if dx * dx + dz * dz - distance * distance > reach2 { return }
+            let r_idx = usize.wrap(i32.saturate(f32.nearest(step) * PI / f32.nearest(end) * 10430.378f32) & 65535)
+            let radius = 1.5 + f64(tbl.add(r_idx).read() * size)
+            let limit = 16.0 + radius * 2.0
+            if dx.abs() > limit or dz.abs() > limit { continue }
+            let local = Center { x: lx, y: p.y, z: lz }
+            let height = if room { radius / 2.0 } else { radius }
+            if cut(mut blocks, local, radius, height, false) and room { return }
+        }
+    }
+}
+
+pub fn carve(blocks: mut List<u8>, seed: i64, cx: i32, cz: i32, nether: bool) {
+    unsafe {
+        let tbl = ensure_sin_table()
+        if tbl.is_null() {
+            carve_scalar(mut blocks, seed, cx, cz, nether)
+            return
+        }
+        var world = Random.new(seed)
+        let origin = Origin { x: f64(cx * 16), z: f64(cz * 16) }
+        let sx = world.long() / 2 * 2 + 1
+        let sz = world.long() / 2 * 2 + 1
+        // Replay nearby starts so chunk order never affects a tunnel at the border.
+        for x in -8..9 {
+            let xterm = i64(cx + x) * sx
+            for z in -8..9 {
+                let s0 = ((xterm + i64(cz + z) * sz) ^ seed) ^ 0x5deece66di64
+                // skip absent starts only when no earlier bounded draw could retry
+                let s1 = (s0 * LCG_MUL + 11) & LCG_MASK
+                let s2 = (s1 * LCG_MUL + 11) & LCG_MASK
+                let s3 = (s2 * LCG_MUL + 11) & LCG_MASK
+                let s4 = (s3 * LCG_MUL + 11) & LCG_MASK
+                if (s1 >> 17) < 2147483608i64 and (s2 >> 17) < 2147483608i64 and (s3 >> 17) < 2147483608i64 and (s4 >> 17) < 2147483640i64 {
+                    if (i32.wrap(s4 >> 17) % (if nether { 5 } else { 15 })) != 0 { continue }
+                }
+                var r = Random { state: s0 }
+                let limit = r.below(if nether { 10 } else { 40 }) + 1
+                let bound = r.below(limit) + 1
+                let count = r.below(bound)
+                if r.below(if nether { 5 } else { 15 }) != 0 { continue }
+                for _ in 0..count {
+                    let px = x * 16 + r.below(16)
+                    let ceiling = if nether { 128 } else { r.below(120) + 8 }
+                    let py = r.below(ceiling)
+                    let p = Center { x: origin.x + f64(px), y: f64(py), z: origin.z + f64(z * 16 + r.below(16)) }
+                    var paths = 1
+                    if r.below(4) == 0 {
+                        let width = 1.0f32 + r.unit() * 6.0f32
+                        if nether {
+                            tunnel_nether(mut blocks, tbl, origin, mut r, p, width, 0.0, 0.0, -1, 0)
+                        } else {
+                            tunnel(mut blocks, tbl, origin, mut r, p, width, 0.0, 0.0, -1, 0)
+                        }
+                        paths += r.below(4)
+                    }
+                    for _ in 0..paths {
+                        let yaw = r.unit() * PI * 2.0f32
+                        let pitch = (r.unit() - 0.5f32) / 4.0f32
+                        let size = r.unit() * 2.0f32 + r.unit()
+                        if nether {
+                            tunnel_nether(mut blocks, tbl, origin, mut r, p, size * 2.0f32, yaw, pitch, 0, 0)
+                        } else {
+                            tunnel(mut blocks, tbl, origin, mut r, p, size, yaw, pitch, 0, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tunnel_fallback(blocks: mut List<u8>, origin: Origin, source: mut Random, start: Center, size: f32, heading: f32, slope: f32, from: i32, length: i32, nether: bool) {
+    var r = Random.new(source.long())
+    let end = if length == 0 { 112 - r.below(28) } else { length }
+    let room = from < 0
+    let first = if room { end / 2 } else { from }
+    let fork = r.below(end / 2) + end / 4
+    let damping = if r.below(6) == 0 { 0.92f32 } else { 0.7f32 }
+    var p = start
+    var yaw = heading
+    var pitch = slope
+    var turn = 0.0f32
+    var tilt = 0.0f32
+    for step in first..end {
+        let radius = 1.5 + f64(wave(f32.nearest(step) * PI / f32.nearest(end), 0.0) * size)
+        let horizontal = wave(pitch, 16384.0)
+        p.x += f64(wave(yaw, 16384.0) * horizontal)
+        p.y += f64(wave(pitch, 0.0))
+        p.z += f64(wave(yaw, 0.0) * horizontal)
+        pitch = pitch * damping + tilt * 0.1f32
+        yaw += turn * 0.1f32
+        let d1 = (r.unit() - r.unit()) * r.unit()
+        tilt = tilt * 0.9f32 + d1 * 2.0f32
+        let d2 = (r.unit() - r.unit()) * r.unit()
+        turn = turn * 0.75f32 + d2 * 4.0f32
+        if not room and step == fork and size > 1.0f32 {
+            for sign in [-1.0f32, 1.0f32] {
+                let width = r.unit() * 0.5f32 + 0.5f32
+                tunnel_fallback(mut blocks, origin, mut source, p, width, yaw + sign * PI / 2.0f32, pitch / 3.0f32, step, end, nether)
+            }
+            return
+        }
+        if not room and r.below(4) == 0 { continue }
+        let local = Center { x: p.x - origin.x, y: p.y, z: p.z - origin.z }
+        let dx = local.x - 8.0
+        let dz = local.z - 8.0
+        let distance = f64(end - step)
+        let reach = f64(size + 2.0f32 + 16.0f32)
+        if dx * dx + dz * dz - distance * distance > reach * reach { return }
+        if dx.abs() > 16.0 + radius * 2.0 or dz.abs() > 16.0 + radius * 2.0 { continue }
+        let height = if room or (nether and from == 0) { radius / 2.0 } else { radius }
+        if cut(mut blocks, local, radius, height, nether) and room { return }
+    }
+}
+
+fn carve_scalar(blocks: mut List<u8>, seed: i64, cx: i32, cz: i32, nether: bool) {
+    var world = Random.new(seed)
+    let origin = Origin { x: f64(cx * 16), z: f64(cz * 16) }
+    let sx = world.long() / 2 * 2 + 1
+    let sz = world.long() / 2 * 2 + 1
+    for x in -8..9 {
+        for z in -8..9 {
+            var r = Random.new((i64(cx + x) * sx + i64(cz + z) * sz) ^ seed)
+            let limit = r.below(if nether { 10 } else { 40 }) + 1
+            let bound = r.below(limit) + 1
+            let count = r.below(bound)
+            if r.below(if nether { 5 } else { 15 }) != 0 { continue }
+            for _ in 0..count {
+                let px = x * 16 + r.below(16)
+                let ceiling = if nether { 128 } else { r.below(120) + 8 }
+                let py = r.below(ceiling)
+                let p = Center { x: origin.x + f64(px), y: f64(py), z: origin.z + f64(z * 16 + r.below(16)) }
+                var paths = 1
+                if r.below(4) == 0 {
+                    let width = 1.0f32 + r.unit() * 6.0f32
+                    tunnel_fallback(mut blocks, origin, mut r, p, width, 0.0, 0.0, -1, 0, nether)
+                    paths += r.below(4)
+                }
+                for _ in 0..paths {
+                    let yaw = r.unit() * PI * 2.0f32
+                    let pitch = (r.unit() - 0.5f32) / 4.0f32
+                    let size = r.unit() * 2.0f32 + r.unit()
+                    tunnel_fallback(mut blocks, origin, mut r, p, if nether { size * 2.0f32 } else { size }, yaw, pitch, 0, 0, nether)
+                }
+            }
+        }
+    }
+}
