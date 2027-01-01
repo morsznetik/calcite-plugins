@@ -1,11 +1,9 @@
-/build/
-/cache/
-/logs/
-/beta173/native/
-/*.calcite
-*.jar
-*.class
+build/
+logs/
+cache/
+*.calcite
+*.so
 *.log
-__pycache__/
 .env
 .env.*
+__pycache__/

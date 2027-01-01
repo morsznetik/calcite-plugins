@@ -1,0 +1,18 @@
+id = "worlds"
+name = "Aragonite"
+version = "0.3.0"
+api_version = "1.170"
+capabilities = ["commands", "persistence", "dynamic_worlds", "world_write", "events", "player_admin"]
+
+[directory]
+summary = "Create named worlds with independent seeds, reopen them on startup and let players travel between them with a return command."
+category = "world"
+tags = ["worlds", "teleport", "management", "multiverse"]
+description_file = "assets/description.md"
+notes = "Adds permission-aware world completion, private world defaults and access checks on join, world change and respawn."
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+players = "no_client_install"

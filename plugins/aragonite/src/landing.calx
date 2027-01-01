@@ -1,0 +1,45 @@
+module landing
+
+import calcite.{AbiError, BLOCK_FLAG_AIR, BLOCK_FLAG_FALLS, BLOCK_FLAG_FULL_CUBE, BLOCK_FLAG_SOLID, BlockPos, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, Location, RegionCtx, World}
+
+fn safe(ctx: RegionCtx, world: World, x: i32, y: i32, z: i32) -> bool ! AbiError {
+    let floor = try ctx.terrain_block_get(world, BlockPos { x: x, y: y - 1, z: z })
+    let info = try ctx.block_info(floor)
+    let required = BLOCK_FLAG_FULL_CUBE | BLOCK_FLAG_SOLID
+    if (info.flags & required) != required or (info.flags & BLOCK_FLAG_FALLS) != 0 or info.fluid != 0 { return false }
+    let name = try ctx.block_state_name(floor)
+    if name.starts_with("minecraft:magma_block") or name.starts_with("minecraft:campfire") or
+        name.starts_with("minecraft:cactus") or name.starts_with("minecraft:powder_snow") { return false }
+    for dy in [0, 1] {
+        let state = try ctx.terrain_block_get(world, BlockPos { x: x, y: y + dy, z: z })
+        if ((try ctx.block_info(state)).flags & BLOCK_FLAG_AIR) == 0 { return false }
+    }
+    return true
+}
+
+// Each attempt stays in one requested chunk. Spread the Nether scan across ticks.
+pub fn search(ctx: RegionCtx, world: World, nether: bool, back: bool, x: i32, y: i32, z: i32, step: i32) -> Location? ! AbiError {
+    for info in try ctx.server_worlds() {
+        if info.world != world.raw { continue }
+        let high = info.min_y + info.height - 2
+        let low = info.min_y + 1
+        for i in 0..16 {
+            if back and i > 0 { break }
+            let dx = if back { x } else { x + (i % 4) * 3 }
+            let dz = if back { z } else { z + (i / 4) * 3 }
+            let top = if back { y } else if nether { 120 - step * 8 } else {
+                try ctx.terrain_top_y(world, dx, dz, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES)
+            }
+            let depth = if nether and not back { 8 } else { 1 }
+            for offset in 0..depth {
+                let feet = top - offset
+                if feet < low or feet > high { continue }
+                if try safe(ctx, world, dx, feet, dz) {
+                    return some(Location { world: world.raw, x: f64(dx) + 0.5, y: f64(feet), z: f64(dz) + 0.5 })
+                }
+            }
+        }
+        break
+    }
+    return none
+}
