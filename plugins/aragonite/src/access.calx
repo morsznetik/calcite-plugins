@@ -1,0 +1,102 @@
+module access
+
+import policy.{valid}
+import calcite.{AbiError, GlobalCtx, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, Player, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Access, config, permission}
+import calcite.kit.{LiveCtx, Part, has_permission}
+
+@permission("worlds.purge", default: Access.Op, level: 4)
+pub struct PurgePermission {}
+
+@permission("worlds.coords")
+pub struct CoordsPermission {}
+
+@permission("worlds.position", default: Access.Op, level: 2)
+pub struct PositionPermission {}
+
+@permission("worlds.manage", default: Access.Op, level: 2)
+pub struct AdminPermission {}
+
+@permission("worlds.send", default: Access.Op, level: 2)
+pub struct SendPermission {}
+
+@permission("worlds.backup", default: Access.Op, level: 2)
+pub struct BackupPermission {}
+
+@permission("worlds.destroy", default: Access.Op, level: 4)
+pub struct DestroyPermission {}
+
+@permission("worlds.who", default: Access.Op, level: 2)
+pub struct WhoPermission {}
+
+@permission("worlds.create", default: Access.Op, level: 2)
+pub struct CreatePermission {}
+
+@permission("worlds.load", default: Access.Op, level: 2)
+pub struct LoadPermission {}
+
+@permission("worlds.unload", default: Access.Op, level: 2)
+pub struct UnloadPermission {}
+
+@permission("worlds.list")
+pub struct ListPermission {}
+
+@permission("worlds.teleport")
+pub struct TeleportPermission {}
+
+@permission("worlds.back")
+pub struct BackPermission {}
+
+@permission("worlds.bypass", default: Access.Nobody)
+pub struct BypassPermission {}
+
+@permission("worlds.exempt.fee", default: Access.Nobody)
+pub struct FreeTravel {}
+
+@permission("worlds.exempt.limit", default: Access.Nobody)
+pub struct IgnoreLimit {}
+
+@permission("worlds.exempt.mode", default: Access.Nobody)
+pub struct KeepMode {}
+
+@permission("worlds.exempt.flight", default: Access.Nobody)
+pub struct KeepFlight {}
+
+@config
+pub struct Settings {
+    /// World names requiring an explicit access grant even without a provider.
+    pub restricted_worlds: List<String> = []
+    /// First-time players start at this world's operator-maintained safe spawn.
+    pub welcome_world: String = ""
+}
+
+pub struct WorldAccess {}
+
+impl Part for WorldAccess {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.permission_register_namespace("worlds.access", PERMISSION_DEFAULT_EVERYONE)
+        // Settings.get falls back to public defaults on malformed TOML.
+        // Refuse the new configuration instead of silently opening private worlds.
+        let settings = match Settings.config_from_text(try ctx.config_read()) {
+            ok(value) => value,
+            err(reason) => {
+                try ctx.log(LOG_LEVEL_WARN, "Invalid worlds config: {reason}")
+                fail AbiError { code: STATUS_BAD_ARGUMENT }
+            },
+        }
+        if not settings.welcome_world.is_empty() and not valid(settings.welcome_world) {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        for name in settings.restricted_worlds {
+            if not valid(name) {
+                try ctx.log(LOG_LEVEL_WARN, "Invalid name in restricted_worlds: {name}")
+                fail AbiError { code: STATUS_BAD_ARGUMENT }
+            }
+            try ctx.permission_register("worlds.access.{name}", PERMISSION_DEFAULT_NOBODY)
+        }
+    }
+}
+
+pub fn allowed<C: LiveCtx>(ctx: C, p: Player, name: String) -> bool ! AbiError {
+    return (try has_permission(ctx, p, "worlds.access.{name}")) or (try BypassPermission.check(ctx, p))
+}

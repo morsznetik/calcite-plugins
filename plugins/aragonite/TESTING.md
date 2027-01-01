@@ -2,6 +2,44 @@
 
 Use a fresh disposable server directory, a locally accepted EULA and the matching vanilla cache. Bind only to loopback. Keep authentication enabled for ordinary clients. The local protocol fixture used an isolated offline server on 127.0.0.1 and never connected to a public game server.
 
+## 0.4.0
+
+From this directory, build the package, then run the test below. Supply a fixture directory containing an already accepted `eula.txt` and the matching `cache/vanilla-26.4.1.data`. It copies only those files and the local package. Port 28741 on loopback must be free. It removes its temporary save on exit.
+
+```sh
+CALCITE=/absolute/path/to/calcite CALCITE_FIXTURES=/path/to/fixture agent-python checks/lifecycle.py
+```
+
+Set `ARAGONITE_030` to an existing 0.3.0 package to also exercise an upgrade with one enabled and one disabled definition. The suite checks template discovery, clonearea bounds and opening from an empty template, flat recipe persistence and regeneration, fixed biome creation, gameplay rule copying, alias conflicts, snapshot, restart, rollback and deletion in the disposable save.
+
+Set `LUXPERMS` to a local LuxPerms 0.2.2 package to include the login tests. The disposable fixture grants LuxPerms the providers capability and enables offline login without compression only on loopback. The protocol 779 probe sets a welcome spawn, holds one connection in configuration while another takes the final slot, then checks refusal before a play position arrives. After restarting with a revoked grant it checks refusal on the first connection and retries after restoring access.
+
+On Calcite c0a426f9 (API 1.187), the native Linux x64 package and a WASM-only repack both passed lifecycle, upgrade, restart and LuxPerms login tests. Manual client checks also covered an existing player returning to the Overworld, a new player without access falling back to vanilla placement, and a saved player with a limit exemption reconnecting to a full private lobby. One LuxPerms permission call exceeded its tick budget during plugin reload. Recheck permissions after a reload and inspect the server log for provider warnings.
+
+### API 1.186 checks
+
+On Calcite 5739b36b (API 1.186), the lifecycle suite passed with native Linux x64 and a WASM-only repack. The upgrade test passed on Linux x64. With LuxPerms 0.2.2, a loopback client reached a desert flat world at Y -59 using w:, a:, p: and e: travel. A missing position grant denied exact travel. A 42 XP fee refused the trip until the fee exemption was granted. A mode exemption restored survival after policy refresh. Command-spawned cows were blocked and then allowed. An occupied world refused to unload. Two empty worlds unloaded and reopened in a batch. A player's snapshot request required a matching confirmation for that world.
+
+For the API 1.187 package, the Linux ARM64 and Windows x64 libraries initialized and reported ABI 1.187 under QEMU and Wine respectively. Other cross targets received file-format inspection only. No native Windows or macOS server or cross-platform speed comparison was run. Coverage excludes exact structure placement, copying nonempty region contents, real bed and anchor deaths and saturation of terrain tickets.
+
+### API 1.181 checks
+
+Additional local testing on Linux x64 used Calx 0.1.0-nightly.202612312234 and Calcite 9c1a4ccd, API 1.181. The following checks span the development builds and packaged candidate.
+
+- Upgrade from 0.3.0 with one enabled and one disabled definition. Confirm the original signed seeds and startup states. Reload with `plugin reload worlds`.
+- Check a flat Overworld mirror by travelling to Y -60. Open large biomes, caves and floating islands. Copy an offline template both by explicit settings and by base generation. Forget an offline copy. Regenerate under a different name.
+- Use two clients to verify a one-player limit, and check denial of staff commands as a non-operator. Confirm a hidden destination disappears from list and that exclusion from the current world prevents travel through an alias.
+- Set a spawn and an anchor. Use a staff send, player travel, return and exact coordinates. Compare survival, adventure and creative on entry and exit, including flight flags. Check a seven-point fee with zero points, then with seven and verify back.
+- Set PvP, difficulty, spawning, clock, border and weather. Disable weather and request thunder. Verify info on a later tick. Block a skeleton summon, allow it again, and purge a pig within a small radius.
+- Confirm a cold respawn route by requesting respawn after death. Observe vanilla placement followed by the configured landing. Place an End portal under a player to check a configured route and check that disabling portal use keeps the player in place.
+- With a separate provider test build, create named Overworld and Nether targets with seed 42. Visit both and place a marker block in the Overworld. Restart and confirm the provider still loads, both are accessible and the marker remains.
+- Install dual-architecture packages under strict mode. Verify the welcome route, reconnect, staff send to an anchor, respawn route, refused occupied snapshot, plugin reload, portal route and provider marker. The ARM64 libraries passed ELF inspection, QEMU loading, runtime initialization and the ABI call.
+- On the final package, check meeting another player, refusal when a group exceeds capacity and evacuation of two players to an anchor. Verify occupancy changes from 2 to 0 before unloading. Reopen, check the marker and visit both provider worlds. With natural regeneration disabled, verify autoheal restores 14 health to 20, then disable it and verify health stays at 14 after another six points of damage. Confirm food returns to 20 during a hunger test.
+
+- On the final Linux x64 package, run LuxPerms 0.2.2 in strict mode with the providers grant. Add vault to `restricted_worlds`. A non-operator could see only hub until the builders group granted `worlds.access.vault`. Granting `worlds.manage` and `worlds.send` allowed changing PvP and requesting travel without granting snapshot or delete. A direct denial overrode group access for list, tp, back and send. Revoking manage blocked modify. The denial survived Aragonite reload and server restart. Removing the direct denial restored group visibility. Restarting without LuxPerms hid vault and denied entry again.
+
+Native ARM gameplay, high concurrency, hot process handoff, hunger and healing behavior under sustained gameplay, every preset's terrain fidelity and failure injection during file operations remain unverified.
+
 ## Operator checks
 
 Run the following on the console. Check each reply and wait for the requested state before the next group.

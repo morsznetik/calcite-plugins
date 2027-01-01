@@ -1,0 +1,379 @@
+module lifecycle
+
+import policy.{Definition, valid, preset_ok}
+import std.nbt.{Tag}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_UNSUPPORTED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY, World}
+import calcite.attrs.{Owner, command, every, nbt, on, on_reload, save, session}
+import calcite.kit.{Event, Greedy, Source, Text, to_bytes}
+
+@save(per: Owner.Global)
+pub struct Catalog {
+    pub worlds: LinkedMap<String, Definition> = LinkedMap<String, Definition>()
+}
+
+@nbt
+pub struct Closing {
+    pub raw: u64
+    pub operation: String
+}
+
+// Handles survive plugin reload, but a new server must reopen by name.
+@session(per: Owner.Global)
+pub struct Jobs {
+    pub started: bool = false
+    pub generation: i64 = 0
+    pub opening: LinkedMap<String, u64> = LinkedMap<String, u64>()
+    pub closing: LinkedMap<String, Closing> = LinkedMap<String, Closing>()
+}
+
+pub fn resolve(catalog: Catalog, input: String) -> String ! Text {
+    if catalog.worlds.contains(input) { return input.copy() }
+    for (name, def) in catalog.worlds {
+        if not input.is_empty() and def.alias == input { return name.copy() }
+    }
+    fail Text.plain("Unknown world.")
+}
+
+fn start(ctx: GlobalCtx, name: String, def: Definition) -> u64 ! AbiError {
+    let dimension = if def.preset == "nether" or def.preset == "end" { "the_{def.preset}" } else { String("overworld") }
+    var settings = LinkedMap<String, Tag>()
+    if def.inherit {
+        // Limit dependencies to the three base worlds. They exist before the
+        // dynamic open queue runs and expose their generator without their seed.
+        settings.insert("like", Tag.String("minecraft:{dimension}"))
+    } else {
+        settings.insert("dimension_type", Tag.String("minecraft:{dimension}"))
+        settings.insert("generator", Tag.String("minecraft:{def.preset}"))
+        settings.insert("seed", Tag.Long(def.seed))
+    }
+    if let enabled = def.structures { settings.insert("structures", Tag.Byte(if enabled { 1 } else { 0 })) }
+    if def.preset == "flat" {
+        var flat = LinkedMap<String, Tag>()
+        flat.insert("biome", Tag.String("minecraft:{def.biome}"))
+        var layers = List<Tag>()
+        for item in def.layers {
+            let pair = item.split("*")
+            if pair.len() != 2 or not valid(pair[1]) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+            let height = i32.parse(pair[0]) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+            if height <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+            var layer = LinkedMap<String, Tag>()
+            layer.insert("height", Tag.Int(height))
+            layer.insert("block", Tag.String("minecraft:{pair[1]}"))
+            layers.push(Tag.Compound(layer))
+        }
+        flat.insert("layers", Tag.List(layers))
+        settings.insert("flat", Tag.Compound(flat))
+    } else if not def.biome.is_empty() {
+        settings.insert("biome", Tag.String("minecraft:{def.biome}"))
+    }
+    if not def.source.is_empty() { settings.insert("source", Tag.String(def.source.copy())) }
+    if not def.source_area.is_empty() { settings.insert("source_area", Tag.IntArray(def.source_area.copy())) }
+    return (try ctx.world_create("worlds:{name}", to_bytes(Tag.Compound(settings)))).raw
+}
+
+pub fn idle(jobs: Jobs, name: String) ! Text {
+    if jobs.opening.contains(name) { fail Text.plain("{name} is opening.") }
+    if jobs.closing.contains(name) { fail Text.plain("{name} is saving.") }
+}
+
+fn queue(ctx: GlobalCtx, name: String, def: Definition, catalog: mut Catalog) -> Text ! Text {
+    var jobs = try Jobs.of(ctx)
+    try idle(jobs, name)
+    let raw = try start(ctx, name, def)
+    jobs.opening.insert(name.copy(), raw)
+    try jobs.put(ctx)
+    var saved = def.copy()
+    saved.enabled = true
+    catalog.worlds.insert(name.copy(), saved)
+    try catalog.put(ctx)
+    if def.inherit { return Text.plain("Opening {name} like the server's {def.preset}.") }
+    return Text.plain("Opening {name} ({def.preset}, seed {def.seed}). Check /worlds list.")
+}
+
+@command("worlds generate", aliases: "mv generate,mvgenerate", requires: "worlds.create", help: "Name, preset, seed, biome or default, structures true/false, then flat layers or default.")
+pub fn generate(ctx: GlobalCtx, name: String, preset: String, seed: i64, biome: String, structures: bool, layers: Greedy) -> Text ! Text {
+    if not valid(name) or not valid(biome) { fail Text.plain("Invalid name or biome.") }
+    var def = Definition { preset: preset.copy(), seed: seed, structures: some(structures) }
+    if biome != "default" { def.biome = biome.copy() }
+    if preset == "flat" {
+        if def.biome.is_empty() { def.biome = "plains" }
+        if layers.text.len() > 1024 { fail Text.plain("Layer recipe too long.") }
+        def.layers = layers.text.split(",")
+    } else if not preset_ok(preset) or layers.text != "default" {
+        fail Text.plain("Use flat with 1*bedrock,3*dirt,1*grass_block or a noise preset with default layers.")
+    }
+    var catalog = try Catalog.of(ctx)
+    if let ok(_) = resolve(catalog, name) { fail Text.plain("Name or alias in use.") }
+    return try queue(ctx, name, def, mut catalog)
+}
+
+@command("worlds templates", aliases: "mv templates,mvtemplates", requires: "worlds.backup", help: "List operator-provided templates.")
+pub fn templates(ctx: GlobalCtx) -> Text ! Text {
+    let names = match ctx.world_template_list() {
+        ok(list) => list,
+        err(e) => {
+            if e.code == STATUS_UNSUPPORTED { fail Text.plain("Set world-templates in calcite.properties first.") }
+            fail Text.plain("Cannot read templates: {e.name()}.")
+        },
+    }
+    if names.is_empty() { return Text.plain("No templates.") }
+    return Text.plain(names)
+}
+
+@command("worlds create", aliases: "mv create,mvcreate", requires: "worlds.create", help: "Create a world by name, preset and optional numeric seed.")
+pub fn create(ctx: GlobalCtx, name: String, preset: String = "overworld", seed: i64? = none) -> Text ! Text {
+    return try create_new(ctx, name, preset, seed, String())
+}
+
+fn create_new(ctx: GlobalCtx, name: String, preset: String, seed: i64?, source: String) -> Text ! Text {
+    if not valid(name) { fail Text.plain("Use 1-32 lowercase letters, digits, underscores or hyphens.") }
+    if preset == "mirror" {
+        if seed != none { fail Text.plain("Mirror inherits the server Overworld seed.") }
+        return try mirror(ctx, name, "overworld", source)
+    }
+    if not preset_ok(preset) { fail Text.plain("Use overworld, nether, end, amplified, large_biomes, caves, floating_islands or mirror.") }
+    var catalog = try Catalog.of(ctx)
+    if let ok(_) = resolve(catalog, name) { fail Text.plain("{name} already exists. Use /worlds load.") }
+    let chosen = if let n = seed { n } else { i64.wrap(try ctx.random_u64()) }
+    return try queue(ctx, name, Definition { preset: preset.copy(), seed: chosen, source: source.copy() }, mut catalog)
+}
+
+fn mirror(ctx: GlobalCtx, name: String, kind: String, source: String, area: List<i32> = []) -> Text ! Text {
+    if not valid(name) or (kind != "overworld" and kind != "nether" and kind != "end") {
+        fail Text.plain("Use a valid name and overworld, nether or end.")
+    }
+    var catalog = try Catalog.of(ctx)
+    if let ok(_) = resolve(catalog, name) { fail Text.plain("Name or alias in use.") }
+    return try queue(ctx, name, Definition { preset: kind.copy(), inherit: true, source: source.copy(), source_area: area.copy() }, mut catalog)
+}
+
+@command("worlds clonearea", aliases: "mv clonearea,mvclonearea", requires: "worlds.backup", help: "Copy template region files intersecting a block rectangle into a new world.")
+pub fn clone_area(ctx: GlobalCtx, source: String, name: String, kind: String, x1: i32, z1: i32, x2: i32, z2: i32) -> Text ! Text {
+    if not valid(source) { fail Text.plain("Invalid template name.") }
+    if x1 > x2 or z1 > z2 { fail Text.plain("Specify minimum X Z before maximum X Z.") }
+    return try mirror(ctx, name, kind, source, [x1, z1, x2, z2])
+}
+
+@command("worlds clone", aliases: "mv clone,mvclone", requires: "worlds.backup", help: "Copy an offline template using a base dimension's generator.")
+pub fn clone_template(ctx: GlobalCtx, source: String, name: String, kind: String = "overworld") -> Text ! Text {
+    if not valid(source) { fail Text.plain("Invalid template name.") }
+    return try mirror(ctx, name, kind, source)
+}
+
+pub fn open_world(ctx: GlobalCtx, name: String) -> Text ! Text {
+    var catalog = try Catalog.of(ctx)
+    let def = catalog.worlds.remove(name) else fail Text.plain("Unknown world.")
+    if let ok(_) = ctx.world_by_name("worlds:{name}") { fail Text.plain("{name} is already open.") }
+    return try queue(ctx, name, def, mut catalog)
+}
+
+pub fn unload(ctx: GlobalCtx, name: String) -> Text ! Text {
+    var catalog = try Catalog.of(ctx)
+    if not catalog.worlds.contains(name) { fail Text.plain("Unknown world.") }
+    var jobs = try Jobs.of(ctx)
+    try idle(jobs, name)
+    let world = match ctx.world_by_name("worlds:{name}") {
+        ok(w) => w,
+        err(e) => {
+            if e.code != STATUS_NOT_FOUND { fail Text.plain("Lookup failed: {e.name()}.") }
+            // An unsuccessful open can leave an enabled definition with no handle.
+            catalog.worlds[name].enabled = false
+            try catalog.put(ctx)
+            return Text.plain("{name} is offline. Explicit autoload settings still apply.")
+        },
+    }
+    for player in try ctx.server_players() {
+        if player.world == world.raw { fail Text.plain("{name} is occupied. Have everyone leave first.") }
+    }
+    // Only the poller drives the save, including its first call.
+    jobs.closing.insert(name.copy(), Closing { raw: world.raw, operation: "unload" })
+    try jobs.put(ctx)
+    return Text.plain("Requested save and unload of {name}. Check /worlds list.")
+}
+
+fn file_step(ctx: GlobalCtx, w: World, operation: String) ! AbiError {
+    match operation {
+        "snapshot" => try ctx.world_snapshot(w),
+        "rollback" => try ctx.world_rollback(w),
+        "delete" => try ctx.world_delete(w),
+        "unload" => try ctx.world_unload(w, true),
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+}
+
+// A second player or a later login cannot consume another player's prompt.
+@session(per: Owner.Player)
+pub struct Confirmation {
+    pub name: String = ""
+    pub action: String = ""
+    pub player: u64 = 0
+    pub expires: i64 = 0
+    pub generation: i64 = 0
+}
+
+fn file_job(ctx: GlobalCtx, src: Source, name: String, operation: String, confirm: String) -> Text ! Text {
+    let catalog = try Catalog.of(ctx)
+    if not catalog.worlds.contains(name) { fail Text.plain("Use the canonical world name.") }
+    var jobs = try Jobs.of(ctx)
+    try idle(jobs, name)
+    if let p = src.player() {
+        let now = try ctx.server_tick()
+        if confirm.is_empty() {
+            let prompt = Confirmation { player: p.raw, name: name.copy(), action: operation.copy(), expires: now + 600, generation: jobs.generation }
+            try prompt.put(ctx, p)
+            return Text.plain("Confirm {operation} within 600 ticks with /worlds {operation} {name} {name}.")
+        }
+        let prompt = try Confirmation.of(ctx, p)
+        if prompt.player != p.raw or prompt.name != name or prompt.action != operation or now >= prompt.expires or prompt.generation != jobs.generation {
+            fail Text.plain("Request /worlds {operation} {name} first. Confirmation missing or expired.")
+        }
+        try Confirmation.clear(ctx, p)
+    }
+    if name != confirm { fail Text.plain("Repeat the canonical world name to confirm {operation}.") }
+    if operation == "remove" or operation == "delete" {
+        for (key, def) in catalog.worlds {
+            if key != name and (def.excluded.contains(name) or def.respawn == name or def.nether == name or def.end == name or def.overworld == name) {
+                fail Text.plain("Clear the route from {key} first.")
+            }
+        }
+        if operation == "remove" {
+            if let err(e) = ctx.world_by_name("worlds:{name}") {
+                if e.code != STATUS_NOT_FOUND { fail Text.plain(e.name()) }
+                var updated = catalog.copy()
+                _ = updated.worlds.remove(name)
+                try updated.put(ctx)
+                return Text.plain("Forgot {name}. Files are unchanged.")
+            }
+            fail Text.plain("Unload {name} first.")
+        }
+    }
+    let w = try ctx.world_by_name("worlds:{name}")
+    for player in try ctx.server_players() {
+        if player.world == w.raw { fail Text.plain("{name} is occupied.") }
+    }
+    jobs.closing.insert(name.copy(), Closing { raw: w.raw, operation: operation.copy() })
+    try jobs.put(ctx)
+    return Text.plain("Queued {operation} for {name}. Check the log for completion before loading.")
+}
+
+@command("worlds snapshot", aliases: "mv snapshot,mvsnapshot", requires: "worlds.backup", help: "Close and replace the single snapshot. Players request first, then repeat name to confirm.")
+pub fn snapshot(ctx: GlobalCtx, src: Source, name: String, confirm: String = "") -> Text ! Text {
+    return try file_job(ctx, src, name, "snapshot", confirm)
+}
+
+@command("worlds rollback", aliases: "mv rollback,mvrollback", requires: "worlds.destroy", help: "Replace world with snapshot. Players request first, then repeat name to confirm.")
+pub fn rollback(ctx: GlobalCtx, src: Source, name: String, confirm: String = "") -> Text ! Text {
+    return try file_job(ctx, src, name, "rollback", confirm)
+}
+
+@command("worlds delete", aliases: "mv delete,mvdelete", requires: "worlds.destroy", help: "Delete world and snapshot. Players request first, then repeat name to confirm.")
+pub fn delete(ctx: GlobalCtx, src: Source, name: String, confirm: String = "") -> Text ! Text {
+    return try file_job(ctx, src, name, "delete", confirm)
+}
+
+@command("worlds remove", aliases: "mv remove,mvremove", requires: "worlds.destroy", help: "Forget offline definition only. Players request first, then repeat name to confirm.")
+pub fn remove(ctx: GlobalCtx, src: Source, name: String, confirm: String = "") -> Text ! Text {
+    return try file_job(ctx, src, name, "remove", confirm)
+}
+
+@command("worlds import", aliases: "mv import,mvimport", requires: "worlds.backup", help: "Copy an offline template using its original preset and seed.")
+pub fn template(ctx: GlobalCtx, name: String, source: String, preset: String, seed: i64) -> Text ! Text {
+    if not valid(source) { fail Text.plain("Invalid template name.") }
+    return try create_new(ctx, name, preset, some(seed), source)
+}
+
+@command("worlds regenerate", aliases: "mv regenerate,mvregenerate", requires: "worlds.create", help: "Generate fresh terrain under a new name. The old world stays intact.")
+pub fn regenerate(ctx: GlobalCtx, original: String, name: String, seed: i64? = none) -> Text ! Text {
+    var catalog = try Catalog.of(ctx)
+    if not valid(name) { fail Text.plain("Invalid destination name.") }
+    if let ok(_) = resolve(catalog, name) { fail Text.plain("Name or alias in use.") }
+    let d = catalog.worlds[try resolve(catalog, original)].copy()
+    if d.inherit and seed != none { fail Text.plain("Inherited generators cannot take a seed.") }
+    // Regeneration carries only the generator recipe, never a template or policy.
+    let recipe = Definition { preset: d.preset.copy(), seed: seed ?? d.seed, inherit: d.inherit,
+        biome: d.biome.copy(), layers: d.layers.copy(), structures: d.structures }
+    return try queue(ctx, name, recipe, mut catalog)
+}
+
+pub fn ready(ctx: GlobalCtx, name: String) -> World ! Text {
+    if not (try Catalog.of(ctx)).worlds.contains(name) { fail Text.plain("Unknown world.") }
+    try idle(try Jobs.of(ctx), name)
+    return try ctx.world_by_name("worlds:{name}")
+}
+
+@on("server_started")
+pub fn startup(ctx: GlobalCtx, _event: Event) ! AbiError {
+    // A hot restart can carry session data across processes.
+    let prior = try Jobs.of(ctx)
+    try (Jobs { generation: prior.generation + 1 }).put(ctx)
+}
+
+@every(ticks: 1)
+pub fn poll(ctx: GlobalCtx) ! AbiError {
+    var jobs = try Jobs.of(ctx)
+    if jobs.started and jobs.opening.is_empty() and jobs.closing.is_empty() { return }
+    var catalog = try Catalog.of(ctx)
+    if not jobs.started {
+        for (name, def) in catalog.worlds {
+            if not def.automatic() or jobs.opening.contains(name) or jobs.closing.contains(name) { continue }
+            if let ok(_) = ctx.world_by_name("worlds:{name}") { continue }
+            match start(ctx, name, def) {
+                ok(raw) => jobs.opening.insert(name.copy(), raw),
+                err(e) => try ctx.log(LOG_LEVEL_WARN, "Cannot restore {name}: {e.name()}"),
+            }
+        }
+        jobs.started = true
+        try jobs.put(ctx)
+        return
+    }
+
+    var finished = List<String>()
+    for (name, raw) in jobs.opening {
+        match ctx.world_open_state(World { raw: raw }) {
+            ok(WORLD_OPEN_STATE_PENDING) => continue,
+            ok(WORLD_OPEN_STATE_READY) => {
+                if let err(e) = catalog.worlds[name].apply(ctx, World { raw: raw }) {
+                    try ctx.log(LOG_LEVEL_WARN, "Cannot apply settings to {name}: {e.name()}")
+                }
+                try ctx.log(LOG_LEVEL_INFO, "{name} is ready.")
+            },
+            _ => try ctx.log(LOG_LEVEL_WARN, "{name} failed to open. Check the server log and retry /worlds load {name}."),
+        }
+        finished.push(name.copy())
+    }
+    for name in finished { _ = jobs.opening.remove(name) }
+
+    // A failed operation must preserve the previous startup choice.
+    var closed = List<String>()
+    var changed = false
+    for (name, job) in jobs.closing {
+        let operation = job.operation.copy()
+        let w = World { raw: job.raw }
+        if let err(e) = file_step(ctx, w, operation) {
+            if e.code == STATUS_PENDING { continue }
+            let why = if e.code == STATUS_CONFLICT { "occupied or busy" } else { e.name() }
+            try ctx.log(LOG_LEVEL_WARN, "Cannot {operation} {name}: {why}.")
+        } else {
+            if operation == "delete" {
+                _ = catalog.worlds.remove(name)
+            } else {
+                catalog.worlds[name].enabled = false
+            }
+            changed = true
+            try ctx.log(LOG_LEVEL_INFO, "Completed {operation} for {name}.")
+        }
+        closed.push(name.copy())
+    }
+    if changed { try catalog.put(ctx) }
+    for name in closed { _ = jobs.closing.remove(name) }
+    if not closed.is_empty() or not finished.is_empty() { try jobs.put(ctx) }
+}
+
+@on_reload
+pub fn reload(ctx: GlobalCtx, _previous: String) ! AbiError {
+    // The host drops the old tasks and result callbacks. Invalidate their
+    // pending trips without needing the player directory during reload.
+    var jobs = try Jobs.of(ctx)
+    jobs.generation += 1
+    try jobs.put(ctx)
+}

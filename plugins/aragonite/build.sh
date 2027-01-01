@@ -4,8 +4,15 @@ cd "$(dirname "$0")"
 mkdir -p build
 stage=$(mktemp -d build/package.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/worlds/native"
+mkdir -p "$stage/worlds"
 cp -r worlds/plugin.toml worlds/assets "$stage/worlds/"
+calx build --target wasm32 --release src/worlds.calx -o "$stage/worlds/plugin.wasm"
+if [[ ${WASM_ONLY:-0} == 1 ]]; then
+    "${CALCITE:-calcite}" --pack-plugin "$stage/worlds"
+    mv "$stage/worlds.calcite" worlds.calcite
+    exit 0
+fi
+mkdir -p "$stage/worlds/native"
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) arch=x64; cpu=x86-64-v3 ;;
     Linux-aarch64|Linux-arm64) arch=arm64; cpu=armv8-a ;;

@@ -1,0 +1,62 @@
+module admission
+
+import access.{IgnoreLimit, Settings, allowed}
+import lifecycle.{Catalog, Jobs}
+import calcite.{AbiError, GlobalCtx, PlayerInfo, World}
+import calcite.attrs.{Priority, on}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+// A joining player isn't online yet. For live transfers exclude the traveler.
+pub fn has_room(players: List<PlayerInfo>, world: u64, limit: i32, traveler: u64?) -> bool {
+    var count = 0
+    for person in players {
+        if person.world == world and traveler != some(person.player) { count += 1 }
+    }
+    return count < limit
+}
+
+@on("player_initial_spawn", priority: Priority.Late)
+pub fn initial_spawn(ctx: GlobalCtx, e: Event) ! AbiError {
+    if e.get<bool>("first_join") != some(true) { return }
+    let name = (try Settings.get(ctx)).welcome_world
+    if name.is_empty() { return }
+    let p = e.player("player") else return
+    let ok(true) = allowed(ctx, p, name) else return
+    let jobs = try Jobs.of(ctx)
+    if jobs.opening.contains(name) or jobs.closing.contains(name) { return }
+    let catalog = try Catalog.of(ctx)
+    let d = catalog.worlds.find(name) else return
+    // Calcite loads the terrain after this event and does no footing search.
+    let at = d.spawn else return
+    let ok(w) = ctx.world_by_name("worlds:{name}") else return
+    var edit = e.copy()
+    let coords: List<f64> = [at.x, at.y, at.z]
+    try edit.set(ctx, "world", w.raw)
+    try edit.set(ctx, "at", coords)
+}
+
+fn can_join(ctx: GlobalCtx, e: Event) -> bool ! AbiError {
+    let raw = e.get<u64>("world") else return false
+    let id = try ctx.world_name(World { raw: raw })
+    if not id.starts_with("worlds:") { return true }
+    let name = id[7..].copy()
+    let p = e.player("player") else return false
+    if not (try allowed(ctx, p, name)) { return false }
+    let jobs = try Jobs.of(ctx)
+    if jobs.opening.contains(name) or jobs.closing.contains(name) { return false }
+    let catalog = try Catalog.of(ctx)
+    let d = catalog.worlds.find(name) else return false
+    if d.limit == 0 or (try IgnoreLimit.check(ctx, p)) { return true }
+    // Another login may have taken the last place during configuration.
+    return has_room(try ctx.server_players(), raw, d.limit, none)
+}
+
+@on("player_admission", priority: Priority.Late)
+pub fn admit_player(ctx: GlobalCtx, e: Event) ! AbiError {
+    if let ok(true) = can_join(ctx, e) { return }
+    try Event.cancel(ctx, true)
+    // Returning an error after cancellation would roll back the refusal.
+    let reason = Tag.String("World full or unavailable. Check your access or contact an operator.")
+    if let err(_) = ctx.event_set_field("reason", to_bytes(reason)) { return }
+}

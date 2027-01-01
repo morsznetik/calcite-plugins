@@ -1,0 +1,144 @@
+module players
+
+import access.{KeepMode, KeepFlight}
+import lifecycle.{Catalog}
+import policy.{Definition, spawn_reasons}
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx, RegistryEntry, World}
+import std.nbt.{Tag}
+import calcite.attrs.{Owner, every, message, on, save}
+import calcite.kit.{Delivery, Event, To}
+
+pub fn managed(ctx: RegionCtx, w: World) -> Definition? ! AbiError {
+    let id = try ctx.world_name(w)
+    if not id.starts_with("worlds:") { return none }
+    let catalog = try Catalog.of(ctx)
+    if let d = catalog.worlds.find(id[7..].copy()) { return some(d.copy()) }
+    return none
+}
+
+// Carry the player's own settings through chains of policy-controlled worlds.
+// Persist the baseline because a player can disconnect while in creative.
+@save(per: Owner.Player)
+pub struct Baseline {
+    pub mode: u32? = none
+    pub flags: u32 = 0
+}
+
+pub fn apply_player(ctx: RegionCtx, p: Player, w: World) ! AbiError {
+    var d = (try managed(ctx, w)) ?? Definition()
+    if d.mode >= 0 and (try KeepMode.check(ctx, p)) { d.mode = -1 }
+    if d.flight != none and (try KeepFlight.check(ctx, p)) { d.flight = none }
+    var old = try Baseline.of(ctx, p)
+    let active = d.mode >= 0 or d.flight != none
+    if not active and old.mode == none { return }
+    let current = try ctx.player_game_mode(p)
+    var abilities = try ctx.player_abilities(p)
+    if old.mode == none {
+        old.mode = some(current)
+        old.flags = abilities.flags
+        try old.put(ctx, p)
+    }
+    let mode = if d.mode >= 0 { u32.wrap(d.mode) } else { old.mode ?? current }
+    if current != mode { try ctx.player_set_game_mode(p, mode) }
+    // A mode change resets vanilla ability bits. Never bring creative building
+    // or invulnerability into survival when changing flight in the same call.
+    var flags = if d.mode < 0 { old.flags } else if mode == 1 { 13u32 } else if mode == 3 { 7u32 } else { 0u32 }
+    if let fly = d.flight {
+        if mode != 3 { flags = if fly { flags | 4 } else { flags & 9 } }
+    }
+    if current != mode or abilities.flags != flags {
+        abilities.flags = flags
+        try ctx.player_set_abilities(p, abilities)
+    }
+    if not active {
+        old.mode = none
+        try old.put(ctx, p)
+    }
+}
+
+pub fn refresh_world(ctx: GlobalCtx, w: World) ! AbiError {
+    for person in try ctx.server_players() {
+        if person.world == w.raw {
+            try (Refresh { player: person.player }).send(ctx, To.Player(Player { raw: person.player }), Delivery())
+        }
+    }
+}
+
+@message(region: "refresh_player")
+pub struct Refresh {
+    player: u64
+    food: bool = false
+}
+
+pub fn refresh_player(ctx: RegionCtx, msg: Refresh) ! AbiError {
+    let p = Player { raw: msg.player }
+    let w = World { raw: (try ctx.player_location(p)).world }
+    if not msg.food { try apply_player(ctx, p, w); return }
+    if let d = try managed(ctx, w) {
+        if not d.hunger and (try ctx.player_food(p)).food < 20 { try ctx.player_set_food(p, 20, 5.0f32) }
+        if d.autoheal { try ctx.player_heal(p, 1.0f32) }
+    }
+}
+
+@every(ticks: 20)
+pub fn feed(ctx: GlobalCtx) ! AbiError {
+    let catalog = try Catalog.of(ctx)
+    for (name, d) in catalog.worlds {
+        if d.hunger and not d.autoheal { continue }
+        let ok(w) = ctx.world_by_name("worlds:{name}") else continue
+        for person in try ctx.server_players() {
+            if person.world == w.raw {
+                try (Refresh { player: person.player, food: true }).send(ctx, To.Player(Player { raw: person.player }), Delivery())
+            }
+        }
+    }
+}
+
+@on("entity_spawn")
+pub fn filter_spawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else return
+    let ok(w) = ctx.entity_world(entity) else return
+    let d = try managed(ctx, w) else return
+    if d.blocked.is_empty() and d.blocked_reasons.is_empty() { return }
+    let snapshot_data = try ctx.entity_snapshot(entity)
+    if (snapshot_data.flags & 64) == 0 { return }
+    if not d.blocked_reasons.is_empty() {
+        let reasons = spawn_reasons()
+        if let Tag.Int(reason) = e.fields["reason"] {
+            let index = usize.wrap(reason)
+            if index < reasons.len() and d.blocked_reasons.contains(reasons[index]) { try Event.cancel(ctx, true); return }
+        }
+        if d.blocked.is_empty() { return }
+    }
+    let kind = try ctx.id_name(RegistryEntry { raw: snapshot_data.kind })
+    if d.blocked.contains(kind.trim_prefix("minecraft:").copy()) { try Event.cancel(ctx, true) }
+}
+
+@on("entity_heal")
+pub fn heal(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(reason) = e.fields["reason"] else return
+    if reason != "eating" and reason != "peaceful" { return }
+    let entity = e.entity("entity") else return
+    if ((try ctx.entity_snapshot(entity)).flags & 128) == 0 { return }
+    let d = try managed(ctx, try ctx.entity_world(entity)) else return
+    if not d.regen { try Event.cancel(ctx, true) }
+}
+
+@on("weather_change")
+pub fn weather_change(ctx: GlobalCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("world") else return
+    let id = try ctx.world_name(World { raw: raw })
+    if not id.starts_with("worlds:") { return }
+    let catalog = try Catalog.of(ctx)
+    let d = catalog.worlds.find(id[7..].copy()) else return
+    if not d.weather and (e.get<bool>("raining") == some(true) or e.get<bool>("thundering") == some(true)) {
+        try Event.cancel(ctx, true)
+    }
+}
+
+@on("portal_use")
+pub fn portal(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("from") else return
+    let d = try managed(ctx, World { raw: raw }) else return
+    if not d.portals { try Event.cancel(ctx, true) }
+}

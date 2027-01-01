@@ -1,0 +1,353 @@
+module admin
+
+import access.{FreeTravel, IgnoreLimit, allowed}
+import calcite.abi
+import lifecycle.{Catalog, Jobs, idle, ready, resolve}
+import players.{managed, refresh_world}
+import calcite.{BlockBox, Entity, GlobalCtx, Player, REGISTRY_ENTITY_TYPE, RegionCtx, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, World}
+import policy.{valid}
+import calcite.kit.{Greedy, Place, Source, Text}
+import calcite.attrs.{command}
+
+@command("worlds info", aliases: "mv info,mvinfo", requires: "worlds.manage", help: "Inspect the saved definition and current rules.")
+pub fn inspect_world(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let catalog = try Catalog.of(ctx)
+    let d = catalog.worlds.find(name) else fail Text.plain("Unknown world.")
+    var lines = List<String>()
+    let seed = if d.inherit { String("inherited") } else { "seed {d.seed}" }
+    lines.push("{name} {d.alias} ({d.preset}, {seed}) {d.description}")
+    lines.push("autoload={d.automatic()} limit={d.limit} xp={d.fee} mode={d.mode} hunger={d.hunger} regen={d.regen} autoheal={d.autoheal}")
+    lines.push("respawn={d.respawn} nether={d.nether} end={d.end} overworld={d.overworld} template={d.source}")
+    if let on = d.structures {
+        let layers = d.layers.join(",")
+        lines.push("biome={d.biome} structures={on} layers={layers}")
+    }
+    lines.push("beds={d.beds} anchors={d.anchors_respawn} keepspawn={d.keep_spawn}")
+    if let on = d.void_damage { lines.push("voiddamage={on}") }
+    if d.source_area.len() == 4 {
+        lines.push("Template region bounds: {d.source_area[0]} {d.source_area[1]} to {d.source_area[2]} {d.source_area[3]}")
+    }
+    if let at = d.spawn { lines.push("spawn={at.x} {at.y} {at.z}") }
+    lines.push("hidden={d.hidden} weather={d.weather} portals={d.portals}")
+    if not d.excluded.is_empty() {
+        let sources = d.excluded.join(", ")
+        lines.push("Excluded sources: {sources}")
+    }
+    for (key, value) in d.meta { lines.push("{key}={value}") }
+    if let w = d.flight { lines.push("flight={w}") }
+    if not d.blocked_reasons.is_empty() {
+        let reasons = d.blocked_reasons.join(", ")
+        lines.push("Blocked spawn reasons: {reasons}")
+    }
+    if not d.blocked.is_empty() { lines.push(d.blocked.join(", ")) }
+    if let ok(w) = ready(ctx, name) {
+        let state = try ctx.world_state(w)
+        let bounds = try ctx.world_border(w)
+        let pvp = (state.flags & WORLD_FLAG_PVP) != 0
+        let mobs = (state.flags & WORLD_FLAG_SPAWNING) != 0
+        let raining = (state.flags & WORLD_FLAG_RAINING) != 0
+        lines.push("pvp={pvp} spawning={mobs} difficulty={state.difficulty} time={state.time} rain={raining}")
+        lines.push("border={bounds.diameter} at {bounds.center_x} {bounds.center_z}")
+    } else { lines.push(String("Offline or busy.")) }
+    return Text.plain(lines.join("\n"))
+}
+
+@command("worlds who", aliases: "mv who,mvwho", requires: "worlds.who", help: "List players in a managed world.")
+pub fn who(ctx: GlobalCtx, src: Source, name: String) -> Text ! Text {
+    let w = try ready(ctx, name)
+    if let p = src.player() {
+        if not (try allowed(ctx, p, name)) { fail Text.plain("Access denied.") }
+    }
+    var names = List<String>()
+    for player in try ctx.server_players() {
+        if player.world == w.raw { names.push(try ctx.player_name(Player { raw: player.player })) }
+    }
+    let players = names.join(", ")
+    return Text.plain("{name} ({names.len()}) {players}")
+}
+
+@command("worlds modify", aliases: "mv modify,mvmodify", requires: "worlds.manage", help: "Edit one saved world setting.")
+pub fn modify(ctx: GlobalCtx, name: String, key: String, setting: Greedy) -> Text ! Text {
+    var catalog = try Catalog.of(ctx)
+    if not catalog.worlds.contains(name) { fail Text.plain("Unknown world.") }
+    var d = catalog.worlds[name].copy()
+    try idle(try Jobs.of(ctx), name)
+    let value = setting.text.copy()
+    if key == "alias" {
+        if value == "default" { d.alias = String() }
+        else {
+            if not valid(value) { fail Text.plain("Invalid alias.") }
+            if let ok(_) = resolve(catalog, value) { fail Text.plain("Name or alias in use.") }
+            d.alias = value.copy()
+        }
+    } else if key == "description" {
+        if value.len() > 128 { fail Text.plain("Maximum description length is 128 bytes.") }
+        d.description = if value == "default" { String() } else { value.copy() }
+    } else if key == "respawn" or key == "nether" or key == "end" or key == "overworld" {
+        let route = if value == "default" { String() } else { try resolve(catalog, value) }
+        if not route.is_empty() { try idle(try Jobs.of(ctx), route) }
+        match key {
+            "respawn" => d.respawn = route,
+            "nether" => d.nether = route,
+            "end" => d.end = route,
+            _ => d.overworld = route,
+        }
+    } else if key == "exclude" or key == "include" {
+        let origin = try resolve(catalog, value)
+        try idle(try Jobs.of(ctx), origin)
+        if origin == name { fail Text.plain("Choose another world.") }
+        var kept = List<String>()
+        for item in d.excluded { if item != origin { kept.push(item.copy()) } }
+        if key == "exclude" { kept.push(origin.copy()) }
+        d.excluded = kept
+    } else {
+        if key == "blockmob" { _ = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{value}") }
+        try d.edit(key, value)
+        if key == "keepspawn" and d.keep_spawn {
+            if d.spawn == none { fail Text.plain("Set a spawn first.") }
+            var others = 0
+            for (other, item) in catalog.worlds {
+                if other != name and item.keep_spawn { others += 1 }
+            }
+            if others >= 8 { fail Text.plain("At most eight spawn chunks can be retained.") }
+        }
+    }
+    if let ok(w) = ctx.world_by_name("worlds:{name}") {
+        if key == "hunger" or key == "voiddamage" or key == "pvp" or key == "difficulty" or key == "spawning" or key == "weather" { try d.apply(ctx, w) }
+    }
+    catalog.worlds.insert(name.copy(), d)
+    try catalog.put(ctx)
+    if key == "flight" or key == "mode" {
+        if let ok(w) = ctx.world_by_name("worlds:{name}") { try refresh_world(ctx, w) }
+    }
+    if value == "default" and (key == "pvp" or key == "spawning" or key == "difficulty") {
+        return Text.plain("Cleared saved override. Existing host values can persist until reset explicitly.")
+    }
+    return Text.plain("Saved {name} {key} = {value}.")
+}
+
+@command("worlds copyrules", aliases: "mv copyrules,mvcopyrules", requires: "worlds.manage", help: "Copy gameplay rules to an empty world. Repeat destination to confirm.")
+pub fn copy_rules(ctx: GlobalCtx, original: String, name: String, confirm: String) -> Text ! Text {
+    if name != confirm or name == original { fail Text.plain("Choose another destination and repeat its name.") }
+    var catalog = try Catalog.of(ctx)
+    if not catalog.worlds.contains(original) { fail Text.plain("Unknown source.") }
+    let from = catalog.worlds[original].copy()
+    try idle(try Jobs.of(ctx), original)
+    let w = try ready(ctx, name)
+    for player in try ctx.server_players() {
+        if player.world == w.raw { fail Text.plain("The destination must be empty.") }
+    }
+    // Copy gameplay only. Access, travel, spawn, identity and generator stay local.
+    // An unset host override carries no instruction to change the destination.
+    var d = catalog.worlds[name].copy()
+    if from.pvp != none { d.pvp = from.pvp }
+    if from.spawning != none { d.spawning = from.spawning }
+    if from.difficulty != none { d.difficulty = from.difficulty }
+    if from.void_damage != none { d.void_damage = from.void_damage }
+    d.flight = from.flight
+    d.mode = from.mode
+    d.hunger = from.hunger
+    d.regen = from.regen
+    d.autoheal = from.autoheal
+    d.weather = from.weather
+    d.blocked = from.blocked.copy()
+    d.blocked_reasons = from.blocked_reasons.copy()
+    try d.apply(ctx, w)
+    catalog.worlds.insert(name.copy(), d)
+    try catalog.put(ctx)
+    return Text.plain("Copied gameplay rules from {original} to {name}.")
+}
+
+@command("worlds border", aliases: "mv border,mvborder", requires: "worlds.manage", help: "Set diameter, center X and Z, and optional transition ticks.")
+pub fn border(ctx: GlobalCtx, name: String, diameter: i32, x: i32, z: i32, ticks: i32 = 0) -> Text ! Text {
+    let w = try ready(ctx, name)
+    if diameter < 1 or diameter > 59999968 or ticks < 0 { fail Text.plain("Invalid diameter or duration.") }
+    try ctx.world_set_border_center(w, f64(x), f64(z))
+    try ctx.world_set_border_size(w, f64(diameter), ticks)
+    return Text.plain("Border set for {name}.")
+}
+
+@command("worlds time", aliases: "mv time,mvtime", requires: "worlds.manage", help: "Set the world clock in ticks.")
+pub fn clock(ctx: GlobalCtx, name: String, ticks: i32) -> Text ! Text {
+    try ctx.world_set_time(try ready(ctx, name), ticks)
+    return Text.plain("Clock set for {name}.")
+}
+
+@command("worlds weather", aliases: "mv weather,mvweather", requires: "worlds.manage", help: "Set clear, rain or thunder for a duration in ticks.")
+pub fn weather(ctx: GlobalCtx, name: String, kind: String, ticks: i32 = 6000) -> Text ! Text {
+    let id: i32 = match kind {
+        "clear" => 0,
+        "rain" => 1,
+        "thunder" => 2,
+        _ => fail Text.plain("Use clear, rain or thunder."),
+    }
+    try ctx.world_set_weather(try ready(ctx, name), id, ticks)
+    return Text.plain("Weather requested for {name}.")
+}
+
+@command("worlds list", aliases: "mv list,mvlist", requires: "worlds.list", help: "Show managed worlds and their status.")
+pub fn listing(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    let catalog = try Catalog.of(ctx)
+    let jobs = try Jobs.of(ctx)
+    var lines = List<String>()
+    for (name, def) in catalog.worlds {
+        if def.hidden and src.player() != none { continue }
+        if let p = src.player() {
+            if not (try allowed(ctx, p, name)) { continue }
+        }
+        let state = if jobs.opening.contains(name) { "opening" }
+            else if jobs.closing.contains(name) { "saving" }
+            else if let ok(_) = ctx.world_by_name("worlds:{name}") { "ready" }
+            else if def.automatic() { "unavailable" } else { "offline" }
+        let label = if def.alias.is_empty() { name.copy() } else { "{name} / {def.alias}" }
+        let preset = if def.inherit { "like {def.preset}" } else { def.preset.copy() }
+        let about = if def.description.is_empty() { String() } else { " - {def.description}" }
+        lines.push("{label} ({preset}) - {state}{about}")
+    }
+    if lines.is_empty() { return Text.plain("No accessible worlds.") }
+    return Text.plain(lines.join("\n"))
+}
+
+@command("worlds setspawn", aliases: "mv setspawn,mvsetspawn", requires: "worlds.manage", help: "Save your current block as the managed spawn.")
+pub fn setspawn(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    let (name, at) = try standing(ctx, src)
+    var catalog = try Catalog.of(ctx)
+    catalog.worlds[name].spawn = some(at)
+    try catalog.put(ctx)
+    return Text.plain("Spawn set for {name}. Safety is checked on each trip.")
+}
+
+fn standing(ctx: GlobalCtx, src: Source) -> (String, Place) ! Text {
+    let p = src.player() else fail Text.plain("Players only.")
+    for player in try ctx.server_players() {
+        if player.player != p.raw { continue }
+        let id = try ctx.world_name(World { raw: player.world })
+        if not id.starts_with("worlds:") { break }
+        let name = id[7..].copy()
+        _ = try ready(ctx, name)
+        return (name, Place { world: id.copy(), x: player.x, y: player.y, z: player.z })
+    }
+    fail Text.plain("Stand in a managed world.")
+}
+
+@command("worlds help", aliases: "mv help,mvhelp,mv", requires: "worlds.list", help: "List Aragonite commands.")
+pub fn help_worlds(_ctx: GlobalCtx) -> Text {
+    return Text.plain("Aragonite 0.4.0\nTravel: version, list, tp <world[.anchor]>, anchors <world>, spawn, back, coords\nStaff: info, who, check, send, evacuate, meet, position, anchor, setspawn, modify, copyrules, meta, gamerule, border, weather, time, purge\nFiles: generators, create, generate, templates, import, clone, clonearea, regenerate, load, unload, snapshot, rollback, remove, delete")
+}
+
+@command("worlds version", aliases: "mv version,mvversion", requires: "worlds.list", help: "Show the plugin and running Calcite API versions.")
+pub fn version(ctx: GlobalCtx) -> Text ! Text {
+    var api = 0u32
+    if abi.abi_version(ctx.token, mut api) != 0 { fail Text.plain("API unavailable.") }
+    let major = api >> 16
+    let minor = api & 65535
+    return Text.plain("Aragonite 0.4.0 / Calcite API {major}.{minor}")
+}
+
+@command("worlds generators", aliases: "mv generators,mvgenerators", requires: "worlds.list", help: "List built-in noise presets.")
+pub fn generators(_ctx: GlobalCtx) -> Text {
+    return Text.plain("overworld, nether, end, amplified, large_biomes, caves, floating_islands, mirror (server Overworld), flat (use generate)")
+}
+
+@command("worlds coords", aliases: "mv coords,mvcoords", requires: "worlds.coords", help: "Show your dimension, position and rotation.")
+pub fn coordinates(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Players only.")
+    let loc = try ctx.player_location(p)
+    let id = try ctx.world_name(World { raw: loc.world })
+    return Text.plain("{id} {loc.x} {loc.y} {loc.z} yaw={loc.yaw} pitch={loc.pitch}")
+}
+
+@command("worlds anchor", aliases: "mv anchor,mvanchor", requires: "worlds.manage", help: "Set or delete a named destination in this world.")
+pub fn anchor(ctx: GlobalCtx, src: Source, action: String, label: String) -> Text ! Text {
+    if not valid(label) { fail Text.plain("Invalid anchor name.") }
+    let (name, at) = try standing(ctx, src)
+    var catalog = try Catalog.of(ctx)
+    if action == "set" {
+        catalog.worlds[name].anchors.insert(label.copy(), at)
+    } else if action == "delete" {
+        if catalog.worlds[name].anchors.remove(label) == none { fail Text.plain("Unknown anchor.") }
+    } else { fail Text.plain("Use set or delete.") }
+    try catalog.put(ctx)
+    return Text.plain("Updated {name}.{label}.")
+}
+
+@command("worlds anchors", aliases: "mv anchors,mvanchors", requires: "worlds.teleport", help: "List named destinations in a world.")
+pub fn anchors(ctx: GlobalCtx, src: Source, name: String) -> Text ! Text {
+    let catalog = try Catalog.of(ctx)
+    let key = try resolve(catalog, name)
+    if let p = src.player() {
+        if not (try allowed(ctx, p, key)) { fail Text.plain("Access denied.") }
+    }
+    var labels = List<String>()
+    for (label, _) in catalog.worlds[key].anchors { labels.push("{key}.{label}") }
+    if labels.is_empty() { return Text.plain("No anchors.") }
+    return Text.plain(labels.join(", "))
+}
+
+@command("worlds meta", aliases: "mv meta,mvmeta", requires: "worlds.manage", help: "Store a label, or use default to remove it. See info.")
+pub fn meta(ctx: GlobalCtx, name: String, key: String, value: Greedy) -> Text ! Text {
+    var catalog = try Catalog.of(ctx)
+    if not catalog.worlds.contains(name) or not valid(key) or value.text.len() > 128 { fail Text.plain("Invalid name, key or value.") }
+    try idle(try Jobs.of(ctx), name)
+    if value.text == "default" { _ = catalog.worlds[name].meta.remove(key) }
+    else { catalog.worlds[name].meta.insert(key.copy(), value.text.copy()) }
+    try catalog.put(ctx)
+    return Text.plain("Updated {name} metadata.")
+}
+
+@command("worlds check", aliases: "mv check,mvcheck", requires: "worlds.manage", help: "Check an online player's entry permission.")
+pub fn check_access(ctx: GlobalCtx, player: String, name: String) -> Text ! Text {
+    let p = try ctx.player_by_name(player)
+    let catalog = try Catalog.of(ctx)
+    let key = try resolve(catalog, name)
+    let access = try allowed(ctx, p, key)
+    let grant = "{player} access to {key} = {access}."
+    if not access { return Text.plain(grant) }
+    let target = try ready(ctx, key)
+    let d = catalog.worlds[key].copy()
+    var count = 0
+    var same = false
+    for person in try ctx.server_players() {
+        if person.player == p.raw {
+            same = person.world == target.raw
+            let from = try ctx.world_name(World { raw: person.world })
+            if from.starts_with("worlds:") and d.excluded.contains(from[7..].copy()) {
+                return Text.plain("{grant} Source {from} is excluded.")
+            }
+        } else if person.world == target.raw { count += 1 }
+    }
+    if d.limit > 0 and count >= d.limit and not (try IgnoreLimit.check(ctx, p)) {
+        return Text.plain("{grant} World is full ({count}/{d.limit}).")
+    }
+    let fee = if same or d.fee == 0 or (try FreeTravel.check(ctx, p)) { 0 } else { d.fee }
+    return Text.plain("{grant} Entry checks passed. Travel costs {fee} XP. Landing and payment checked on travel.")
+}
+
+@command("worlds gamerule", aliases: "mv gamerule,mvgamerule", requires: "worlds.manage", help: "Read a rule. Change pvp and spawning with modify.")
+pub fn gamerule(ctx: GlobalCtx, name: String, rule: String) -> Text ! Text {
+    let value = try ctx.world_game_rule(try ready(ctx, name), rule)
+    return Text.plain("{name} {rule} = {value}")
+}
+
+@command("worlds purge", aliases: "mv purge,mvpurge", requires: "worlds.purge", help: "Remove a specific living mob type nearby. Repeat the type to confirm.")
+pub fn purge(ctx: RegionCtx, src: Source, kind: String, radius: i32, confirm: String) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Players only.")
+    if not valid(kind) or kind != confirm or radius < 1 or radius > 32 {
+        fail Text.plain("Use purge <mob> <1-32> <same mob>. Includes pets and named mobs.")
+    }
+    let loc = try ctx.player_location(p)
+    let w = World { raw: loc.world }
+    if (try managed(ctx, w)) == none { fail Text.plain("Stand in a managed world.") }
+    let entry = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}")
+    let x = i32.saturate(loc.x.floor())
+    let y = i32.saturate(loc.y.floor())
+    let z = i32.saturate(loc.z.floor())
+    let area = BlockBox { min_x: x-radius, min_y: y-radius, min_z: z-radius, max_x: x+radius, max_y: y+radius, max_z: z+radius }
+    var count: i32 = 0
+    for mob in try ctx.entities_in_box(w, area) {
+        if mob.kind != entry.raw or (mob.flags & 192) != 64 { continue }
+        try ctx.entity_remove(Entity { raw: mob.entity })
+        count += 1
+    }
+    return Text.plain("Requested removal of {count} {kind}.")
+}

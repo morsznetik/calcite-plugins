@@ -1,0 +1,158 @@
+module policy
+
+import calcite.{AbiError, BlockPos, GlobalCtx, World}
+import calcite.world_tools.{ACT_HUNGER, Guard, mask_of, set_guards}
+import calcite.attrs.{nbt}
+import calcite.kit.{Place, Text}
+
+pub fn valid(name: String) -> bool {
+    if name.is_empty() or name.len() > 32 { return false }
+    for c in name.runes() {
+        if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-') { return false }
+    }
+    return true
+}
+
+pub fn preset_ok(value: String) -> bool {
+    return value == "overworld" or value == "nether" or value == "end" or
+        value == "large_biomes" or value == "amplified" or value == "caves" or value == "floating_islands"
+}
+
+@nbt
+pub struct Definition {
+    pub preset: String = "overworld"
+    pub biome: String = ""
+    pub layers: List<String> = []
+    pub structures: bool? = none
+    pub beds: bool = false
+    pub anchors_respawn: bool = false
+    pub keep_spawn: bool = false
+    pub void_damage: bool? = none
+    pub seed: i64 = 0
+    pub enabled: bool = false
+    pub source: String = ""
+    pub source_area: List<i32> = []
+    pub inherit: bool = false
+    pub alias: String = ""
+    pub description: String = ""
+    pub spawn: Place? = none
+    pub autoload: bool? = none
+    pub pvp: bool? = none
+    pub spawning: bool? = none
+    pub difficulty: i32? = none
+    pub limit: i32 = 0
+    pub fee: i32 = 0
+    pub mode: i32 = -1
+    pub flight: bool? = none
+    pub hunger: bool = true
+    pub regen: bool = true
+    pub autoheal: bool = false
+    pub blocked_reasons: List<String> = []
+    pub blocked: List<String> = []
+    pub hidden: bool = false
+    pub weather: bool = true
+    pub portals: bool = true
+    pub excluded: List<String> = []
+    pub anchors: LinkedMap<String, Place> = LinkedMap<String, Place>()
+    pub meta: LinkedMap<String, String> = LinkedMap<String, String>()
+    pub respawn: String = ""
+    pub nether: String = ""
+    pub end: String = ""
+    pub overworld: String = ""
+}
+
+fn flag(value: String) -> bool ! Text {
+    if value == "true" { return true }
+    if value == "false" { return false }
+    fail Text.plain("Use true or false.")
+}
+
+fn number(value: String, max: i32) -> i32 ! Text {
+    if let n = i32.parse(value) {
+        if n >= 0 and n <= max { return n }
+    }
+    fail Text.plain("Use a whole number from 0 to {max}.")
+}
+
+// Calcite encodes SpawnReason as an integer in entity_spawn.
+pub fn spawn_reasons() -> List<String> {
+    return ["natural", "spawner", "spawn_egg", "breeding", "command", "plugin", "chunk_generation", "structure", "conversion", "other"]
+}
+
+impl Definition {
+    pub fn automatic(self) -> bool {
+        return self.autoload ?? self.enabled
+    }
+
+    // Only durable overrides belong here. Replaying a clock or weather command
+    // on every open would restart its duration.
+    pub fn apply(self, ctx: GlobalCtx, w: World) ! AbiError {
+        // Replace our guards even when the last restriction was cleared offline.
+        var guards = List<Guard>()
+        if not self.hunger {
+            guards.push(Guard { min: BlockPos { x: -30000000, y: -2048, z: -30000000 },
+                max: BlockPos { x: 30000000, y: 2047, z: 30000000 }, deny: mask_of([ACT_HUNGER]) })
+        }
+        try set_guards(ctx, w, guards)
+        if let on = self.void_damage { try ctx.world_set_void_damage(w, on, 4.0f32, -64.0) }
+        if not self.weather and self.preset != "end" and self.preset != "nether" { try ctx.world_set_weather(w, 0, 6000) }
+        if let on = self.pvp { try ctx.world_set_pvp(w, on) }
+        if let on = self.spawning { try ctx.world_set_spawning(w, on) }
+        if let id = self.difficulty { try ctx.world_set_difficulty(w, id) }
+    }
+
+    pub fn edit(mut self, key: String, value: String) ! Text {
+        let reset = value == "default"
+        match key {
+            "pvp" => self.pvp = if reset { none } else { some(try flag(value)) },
+            "spawning" => self.spawning = if reset { none } else { some(try flag(value)) },
+            "difficulty" => self.difficulty = if reset { none } else { some(try number(value, 3)) },
+            "autoload" => self.autoload = if reset { none } else { some(try flag(value)) },
+            "limit" => self.limit = try number(value, 100000),
+            "fee" => self.fee = try number(value, 1000000),
+            "flight" => self.flight = if reset { none } else { some(try flag(value)) },
+            "beds" => self.beds = try flag(value),
+            "anchors" => self.anchors_respawn = try flag(value),
+            "keepspawn" => self.keep_spawn = try flag(value),
+            "voiddamage" => self.void_damage = some(try flag(value)),
+            "hunger" => self.hunger = try flag(value),
+            "regen" => self.regen = try flag(value),
+            "autoheal" => self.autoheal = try flag(value),
+            "hidden" => self.hidden = try flag(value),
+            "weather" => self.weather = try flag(value),
+            "portals" => self.portals = try flag(value),
+            "mode" => self.mode = match value {
+                "survival" => 0,
+                "creative" => 1,
+                "adventure" => 2,
+                "spectator" => 3,
+                "default" => -1,
+                _ => fail Text.plain("Use survival, creative, adventure, spectator or default."),
+            },
+            "blockreason" => {
+                if not spawn_reasons().contains(value) { fail Text.plain("Unknown spawn reason.") }
+                if not self.blocked_reasons.contains(value) { self.blocked_reasons.push(value.copy()) }
+            },
+            "allowreason" => {
+                var kept = List<String>()
+                for item in self.blocked_reasons { if item != value { kept.push(item.copy()) } }
+                self.blocked_reasons = kept
+            },
+            "blockmob" => {
+                if not valid(value) { fail Text.plain("Use a vanilla mob name without minecraft:.") }
+                if not self.blocked.contains(value) { self.blocked.push(value.copy()) }
+            },
+            "allowmob" => {
+                var kept = List<String>()
+                for mob in self.blocked { if mob != value { kept.push(mob.copy()) } }
+                self.blocked = kept
+            },
+            "spawn" => {
+                if not reset { fail Text.plain("Use setspawn or spawn default.") }
+                self.keep_spawn = false
+                self.spawn = none
+            },
+            _ => fail Text.plain("Use pvp, spawning, difficulty, autoload, limit, fee, mode, flight, hunger, regen, autoheal, hidden, weather, portals, beds, anchors, keepspawn, voiddamage, blockreason, allowreason, blockmob, allowmob, exclude, include, spawn, alias, description, respawn, nether, end or overworld."),
+        }
+    }
+}

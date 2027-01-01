@@ -1,13 +1,76 @@
+import access.{FreeTravel, IgnoreLimit, KeepMode, KeepFlight, AdminPermission, BackPermission, BackupPermission, BypassPermission, CoordsPermission, CreatePermission, DestroyPermission, ListPermission, LoadPermission, PositionPermission, PurgePermission, SendPermission, Settings, TeleportPermission, UnloadPermission, WhoPermission, WorldAccess, allowed}
+import lifecycle.{Catalog, Confirmation, CloneArea, CloneTemplate, Create, Delete, Generate, Templates, Jobs, Poll, Regenerate, Reload, Remove, Rollback, Snapshot, Startup, Template, idle, open_world, ready, resolve, unload}
+import players.{Baseline, Feed, FilterSpawn, Heal, Portal, Refresh, WeatherChange, apply_player, managed}
+import admin.{CopyRules, Anchor, Anchors, Border, CheckAccess, Clock, Coordinates, Gamerule, Generators, HelpWorlds, InspectWorld, Listing, Meta, Modify, Purge, Setspawn, Version, Weather, Who}
+import retention.{KeepSpawn, Retained}
+import admission.{InitialSpawn, AdmitPlayer, has_room}
 import landing.{search}
+import calcite.kit.{CommandInput, Ctx, Delivery, Event, LiveCtx, Part, Place, Source, TaskOn, Text, TickCtx, To, arg_spec, arg_text, command_spec, from_bytes, is_command, reply, suggest, tell, to_bytes}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_NOT_FOUND, STATUS_PENDING, TELEPORT_CAUSE_PORTAL, Uuid, World}
 import std.nbt.{Tag}
 import calcite.abi
-import calcite.{AbiError, GlobalCtx, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, Player, RegionCtx, Uuid, LOG_LEVEL_INFO, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_PENDING, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY, World}
-import calcite.attrs.{Access, Owner, Priority, command, config, every, message, nbt, on, on_reload, permission, plugin, save, session, task}
-import calcite.kit.{CommandInput, Configured, Ctx, Delivery, Event, LiveCtx, Part, Place, Source, TaskOn, Text, TickCtx, To, arg_spec, arg_text, command_spec, has_permission, is_command, reply, suggest, tell, to_bytes}
+import calcite.attrs.{Owner, Priority, command, message, on, plugin, save, session, task}
 
-@plugin(id: "worlds", name: "Aragonite", version: "0.3.0", api: "1.170")
+@plugin(id: "worlds", name: "Aragonite", version: "0.4.0", api: "1.187")
 pub struct Aragonite {
+    free_travel: FreeTravel
+    ignore_limit: IgnoreLimit
+    keep_mode: KeepMode
+    keep_flight: KeepFlight
+    confirmation: Confirmation
+    copy_rules: CopyRules
+    allow_admin: AdminPermission
+    allow_purge: PurgePermission
+    allow_coords: CoordsPermission
+    allow_position: PositionPermission
+    help: HelpWorlds
+    generators: Generators
+    coord: Coordinates
+    position: Position
+    anchors: Anchors
+    anchor: Anchor
+    meta: Meta
+    allowed: CheckAccess
+    rule: Gamerule
+    purge: Purge
+    weather_change: WeatherChange
+    portal: Portal
+    allow_send: SendPermission
+    allow_backup: BackupPermission
+    allow_destroy: DestroyPermission
+    allow_who: WhoPermission
     allow_create: CreatePermission
+    info: InspectWorld
+    who: Who
+    modify: Modify
+    border: Border
+    weather: Weather
+    clock: Clock
+    setspawn: Setspawn
+    spawn: Spawn
+    send: SendPlayer
+    evacuate: Evacuate
+    meet: Meet
+    deliver: Transfer
+    baseline: Baseline
+    refresh: Refresh
+    feed: Feed
+    filter: FilterSpawn
+    heal: Heal
+    adopted: Adopted
+    generate: Generate
+    templates: Templates
+    keep_spawn: KeepSpawn
+    retained: Retained
+    template: Template
+    clone_area: CloneArea
+    clone_template: CloneTemplate
+    show_version: Version
+    clone: Regenerate
+    snapshot: Snapshot
+    rollback: Rollback
+    delete: Delete
+    remove: Remove
     allow_load: LoadPermission
     allow_unload: UnloadPermission
     allow_list: ListPermission
@@ -16,6 +79,8 @@ pub struct Aragonite {
     allow_bypass: BypassPermission
     settings: Settings
     access: WorldAccess
+    initial_spawn: InitialSpawn
+    admit_player: AdmitPlayer
     joined: Joined
     changed: WorldChanged
     respawned: Respawned
@@ -37,64 +102,20 @@ pub struct Aragonite {
     startup: Startup
 }
 
-@permission("worlds.create", default: Access.Op, level: 2)
-pub struct CreatePermission {}
-
-@permission("worlds.load", default: Access.Op, level: 2)
-pub struct LoadPermission {}
-
-@permission("worlds.unload", default: Access.Op, level: 2)
-pub struct UnloadPermission {}
-
-@permission("worlds.list")
-pub struct ListPermission {}
-
-@permission("worlds.teleport")
-pub struct TeleportPermission {}
-
-@permission("worlds.back")
-pub struct BackPermission {}
-
-@permission("worlds.bypass", default: Access.Nobody)
-pub struct BypassPermission {}
-
-@config
-pub struct Settings {
-    /// World names requiring an explicit access grant even without a provider.
-    pub restricted_worlds: List<String> = []
-}
-
-pub struct WorldAccess {}
-
-impl Part for WorldAccess {
-    fn part_load(ctx: GlobalCtx) ! AbiError {
-        try ctx.permission_register_namespace("worlds.access", PERMISSION_DEFAULT_EVERYONE)
-        // Settings.get falls back to public defaults on malformed TOML.
-        // Refuse the new configuration instead of silently opening private worlds.
-        let settings = match Settings.config_from_text(try ctx.config_read()) {
-            ok(value) => value,
-            err(reason) => {
-                try ctx.log(LOG_LEVEL_WARN, "Invalid worlds config: {reason}")
-                fail AbiError { code: STATUS_BAD_ARGUMENT }
-            },
-        }
-        for name in settings.restricted_worlds {
-            if not valid(name) {
-                try ctx.log(LOG_LEVEL_WARN, "Invalid name in restricted_worlds: {name}")
-                fail AbiError { code: STATUS_BAD_ARGUMENT }
-            }
-            try ctx.permission_register("worlds.access.{name}", PERMISSION_DEFAULT_NOBODY)
-        }
-    }
-}
-
-fn allowed<C: LiveCtx>(ctx: C, p: Player, name: String) -> bool ! AbiError {
-    return (try has_permission(ctx, p, "worlds.access.{name}")) or (try BypassPermission.check(ctx, p))
-}
-
 fn destination(ctx: RegionCtx, p: Player, id: String) -> bool ! AbiError {
     if not id.starts_with("worlds:") { return true }
-    return try allowed(ctx, p, id[7..].copy())
+    let name = id[7..].copy()
+    if not (try allowed(ctx, p, name)) { return false }
+    if (try Jobs.of(ctx)).closing.contains(name) { return false }
+    let catalog = try Catalog.of(ctx)
+    let d = catalog.worlds.find(name) else return false
+    if not d.excluded.is_empty() {
+        let here = try ctx.world_name(World { raw: (try ctx.player_location(p)).world })
+        if here.starts_with("worlds:") and d.excluded.contains(here[7..].copy()) { return false }
+    }
+    if d.limit == 0 or (try IgnoreLimit.check(ctx, p)) { return true }
+    let w = try ctx.world_by_name(id)
+    return has_room(try ctx.server_players(), w.raw, d.limit, some(p.raw))
 }
 
 // Check the edited destination as late as the cancellable event permits.
@@ -102,10 +123,32 @@ fn destination(ctx: RegionCtx, p: Player, id: String) -> bool ! AbiError {
 @on("player_teleport", priority: Priority.Late)
 pub fn guard_entry(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
+    if e.get<u32>("cause") == some(TELEPORT_CAUSE_PORTAL) {
+        let route_choice = match portal_route(ctx, p, e) {
+            ok(value) => value,
+            err(_) => { try Event.cancel(ctx, true); return },
+        }
+        if let route = route_choice {
+            match redirect(ctx, p, e, route, false) {
+                ok(true) => return,
+                err(problem) => {
+                    if problem.code == STATUS_PENDING {
+                        try Event.cancel(ctx, true)
+                        // Preserve the cancellation even if scheduling is unavailable.
+                        if let err(_) = defer_route(ctx, p, route) { return }
+                        return
+                    }
+                },
+                _ => {},
+            }
+            try Event.cancel(ctx, true)
+            return
+        }
+    }
     let raw = e.get<u64>("to_world") else return
     if (try ctx.player_location(p)).world == raw { return }
-    let id = try ctx.world_name(World { raw: raw })
     // A failed handler loses its cancellation, so handle lookup errors here.
+    let ok(id) = ctx.world_name(World { raw: raw }) else { try Event.cancel(ctx, true); return }
     match destination(ctx, p, id) {
         ok(true) => return,
         ok(false) => try Event.cancel(ctx, true),
@@ -116,101 +159,105 @@ pub fn guard_entry(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
-// Login and respawn cannot be cancelled. Check the actual world after
-// placement, including passengers and redirects that skipped teleport.
+fn portal_route(ctx: RegionCtx, p: Player, e: Event) -> String? ! AbiError {
+    let raw = e.get<u64>("to_world") else return none
+    let d = try managed(ctx, World { raw: (try ctx.player_location(p)).world }) else return none
+    let route = match try ctx.world_name(World { raw: raw }) {
+        "minecraft:the_nether" => d.nether.copy(),
+        "minecraft:the_end" => d.end.copy(),
+        "minecraft:overworld" => d.overworld.copy(),
+        _ => return none,
+    }
+    if route.is_empty() { return none }
+    return some(route)
+}
+
+fn redirect(ctx: RegionCtx, p: Player, event: Event, route: String, death: bool) -> bool ! AbiError {
+    let id = "worlds:{route}"
+    if not (try destination(ctx, p, id)) { return false }
+    let world = try ctx.world_by_name(id)
+    let d = try managed(ctx, world) else return false
+    let at = d.spawn else return false
+    let spot = try search(ctx, world, false, true, i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()), 0) else return false
+    var edit = event.copy()
+    let coords: List<f64> = [spot.x, spot.y, spot.z]
+    try edit.set(ctx, if death { "world" } else { "to_world" }, world.raw)
+    try edit.set(ctx, if death { "at" } else { "to" }, coords)
+    return true
+}
+
+// Passengers, joins and third-party redirects can skip our teleport check.
 fn enforce(ctx: RegionCtx, p: Player) ! AbiError {
     let at = try ctx.player_location(p)
     let id = try ctx.world_name(World { raw: at.world })
-    if let ok(true) = destination(ctx, p, id) { return }
+    if let ok(true) = destination(ctx, p, id) {
+        try apply_player(ctx, p, World { raw: at.world })
+        return
+    }
     try ctx.player_kick(p, to_bytes(Tag.String("World access denied. Ask an operator for access before reconnecting.")))
 }
 
 @on("player_join", priority: Priority.Late)
 pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    // Providers can refresh permissions when the player comes online.
+    try enforce(ctx, p)
+}
+
+@on("hot_restart_adopt")
+pub fn adopted(ctx: RegionCtx, e: Event) ! AbiError {
     if let p = e.player("player") { try enforce(ctx, p) }
 }
 
 @on("player_change_world", priority: Priority.Late)
 pub fn world_changed(ctx: RegionCtx, e: Event) ! AbiError {
-    if let p = e.player("player") { try enforce(ctx, p) }
+    let p = e.player("player") else return
+    try enforce(ctx, p)
+    // Paid moves lack request IDs. Only commit a return point on arrival.
+    let trip = try Trip.of(ctx, p)
+    if trip.paid and trip.generation == (try Jobs.of(ctx)).generation and trip.deadline >= (try ctx.server_tick()) {
+        let id = try ctx.world_name(World { raw: (try ctx.player_location(p)).world })
+        if id == trip.target.world {
+            try (Previous { place: some(trip.origin.copy()) }).put(ctx, p)
+        }
+        try Trip.clear(ctx, p)
+    }
 }
 
 @on("player_respawn", priority: Priority.Late)
 pub fn respawned(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
-    // The respawn event precedes placement and may name a temporary handle.
-    _ = try Verify.after(ctx, TaskOn.Player(p), 1, 0, (try ctx.player_uuid(p)).encode())
+    // An event can't wait for unloaded terrain. Fall back to the normal
+    // checked travel pipeline after placement when the chunk is cold.
+    if let ok(some(d)) = managed(ctx, World { raw: (try ctx.player_location(p)).world }) {
+        let preserve = (d.beds and e.fields["reason"] == Tag.String("bed")) or
+            (d.anchors_respawn and e.fields["reason"] == Tag.String("anchor"))
+        if not preserve and not d.respawn.is_empty() {
+            if let err(reason) = redirect(ctx, p, e, d.respawn, true) {
+                if reason.code == STATUS_PENDING {
+                    try defer_route(ctx, p, d.respawn)
+                    return
+                }
+                try ctx.log(LOG_LEVEL_WARN, "Respawn route unavailable: {reason.name()}")
+            }
+        }
+    }
+    try defer_route(ctx, p, String())
+}
+
+fn defer_route(ctx: RegionCtx, p: Player, route: String) ! AbiError {
+    var capture = (try ctx.player_uuid(p)).encode()
+    capture.extend(to_bytes(Tag.String(route.copy())))
+    _ = try Verify.after(ctx, TaskOn.Player(p), 1, 0, capture)
 }
 
 @task
 pub fn verify(ctx: RegionCtx, captures: List<u8>) ! AbiError {
-    try enforce(ctx, try ctx.player_by_uuid(Uuid.read(captures, 0)))
-}
-
-@nbt
-pub struct Definition {
-    pub preset: String = "overworld"
-    pub seed: i64 = 0
-    pub enabled: bool = false
-}
-
-@save(per: Owner.Global)
-pub struct Catalog {
-    pub worlds: LinkedMap<String, Definition> = LinkedMap<String, Definition>()
-}
-
-// Handles survive plugin reload, but a new server must reopen by name.
-@session(per: Owner.Global)
-pub struct Jobs {
-    pub started: bool = false
-    pub generation: i64 = 0
-    pub opening: LinkedMap<String, u64> = LinkedMap<String, u64>()
-    pub closing: LinkedMap<String, u64> = LinkedMap<String, u64>()
-}
-
-fn valid(name: String) -> bool {
-    if name.is_empty() or name.len() > 32 { return false }
-    for c in name.runes() {
-        if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-') { return false }
-    }
-    return true
-}
-
-fn start(ctx: GlobalCtx, name: String, def: Definition) -> u64 ! AbiError {
-    let dimension = if def.preset == "overworld" { String("overworld") } else { "the_{def.preset}" }
-    var settings = LinkedMap<String, Tag>()
-    settings.insert("dimension_type", Tag.String("minecraft:{dimension}"))
-    settings.insert("generator", Tag.String("minecraft:{def.preset}"))
-    settings.insert("seed", Tag.Long(def.seed))
-    return (try ctx.world_create("worlds:{name}", to_bytes(Tag.Compound(settings)))).raw
-}
-
-fn idle(jobs: Jobs, name: String) ! Text {
-    if jobs.opening.contains(name) { fail Text.plain("{name} is opening.") }
-    if jobs.closing.contains(name) { fail Text.plain("{name} is saving.") }
-}
-
-fn queue(ctx: GlobalCtx, name: String, def: Definition, catalog: mut Catalog) -> Text ! Text {
-    var jobs = try Jobs.of(ctx)
-    try idle(jobs, name)
-    let raw = try start(ctx, name, def)
-    jobs.opening.insert(name.copy(), raw)
-    try jobs.put(ctx)
-    catalog.worlds.insert(name.copy(), Definition { preset: def.preset.copy(), seed: def.seed, enabled: true })
-    try catalog.put(ctx)
-    return Text.plain("Opening {name} ({def.preset}, seed {def.seed}). Check /worlds list.")
-}
-
-@command("worlds create", requires: "worlds.create", help: "Create a world by name, preset and optional numeric seed.")
-pub fn create(ctx: GlobalCtx, name: String, preset: String = "overworld", seed: i64? = none) -> Text ! Text {
-    if not valid(name) { fail Text.plain("Use 1-32 lowercase letters, digits, underscores or hyphens.") }
-    if preset != "overworld" and preset != "nether" and preset != "end" {
-        fail Text.plain("Choose overworld, nether or end.")
-    }
-    var catalog = try Catalog.of(ctx)
-    if catalog.worlds.contains(name) { fail Text.plain("{name} already exists. Use /worlds load {name}.") }
-    let chosen = if let n = seed { n } else { i64.wrap(try ctx.random_u64()) }
-    return try queue(ctx, name, Definition { preset: preset.copy(), seed: chosen }, mut catalog)
+    let p = try ctx.player_by_uuid(Uuid.read(captures, 0))
+    try enforce(ctx, p)
+    let Tag.String(route) = try from_bytes(captures[16..].copy()) else return
+    if route.is_empty() { return }
+    if let err(t) = visit(ctx, p, route, true) { try tell(ctx, p, t) }
 }
 
 // Attribute-based suggestions only receive a prefix. A command part also
@@ -224,16 +271,23 @@ impl Part for NamedCommands {
             ("load", "worlds.load", "global", "Open a saved world."),
             ("unload", "worlds.unload", "global", "Save and close an empty world.")
         ] {
-            let word = arg_spec("name", "word", LinkedMap<String, Tag>(), true)
-            _ = try ctx.command_register(command_spec(["worlds", String(verb)], [word], -1, String(node), scope, help: String(help)))
+            let parser = if verb == "tp" { String("greedy_string") } else { String("word") }
+            let word = arg_spec("name", parser, LinkedMap<String, Tag>(), true)
+            let paths: List<List<String>> = [["worlds", String(verb)], ["mv", String(verb)], ["mv{verb}"]]
+            for path in paths {
+                _ = try ctx.command_register(command_spec(path, [word.copy()], -1, String(node), scope, help: String(help)))
+            }
         }
     }
 
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if not is_command(kind) { return none }
         let ok(cmd) = CommandInput.read(data) else return none
-        if cmd.path.len() != 2 or cmd.path[0] != "worlds" { return none }
-        let verb = cmd.path[1].copy()
+        let verb = if cmd.path.len() == 2 and (cmd.path[0] == "worlds" or cmd.path[0] == "mv") {
+            cmd.path[1].copy()
+        } else if cmd.path.len() == 1 and cmd.path[0].starts_with("mv") {
+            cmd.path[0][2..].copy()
+        } else { return none }
         if verb != "tp" and verb != "load" and verb != "unload" { return none }
         let region = RegionCtx { token: token }
         let global = GlobalCtx { token: token }
@@ -262,16 +316,31 @@ fn respond<C: TickCtx>(ctx: C, line: Text, failed: bool) -> i32? {
     return some(0)
 }
 
-fn manage(ctx: GlobalCtx, verb: String, name: String) -> Text ! Text {
+fn manage_one(ctx: GlobalCtx, verb: String, name: String) -> Text ! Text {
     if verb == "load" { return try open_world(ctx, name) }
     return try unload(ctx, name)
+}
+
+fn manage(ctx: GlobalCtx, verb: String, name: String) -> Text ! Text {
+    if not name.contains("+") { return try manage_one(ctx, verb, name) }
+    let names = name.split("+")
+    if names.len() > 8 { fail Text.plain("Choose at most eight worlds per command.") }
+    var results = List<String>()
+    for item in names {
+        match manage_one(ctx, verb, item) {
+            ok(_) => results.push("{item}: requested"),
+            err(_) => results.push("{item}: refused, check /worlds info"),
+        }
+    }
+    return Text.plain(results.join("\n"))
 }
 
 fn complete<C: TickCtx + LiveCtx + Ctx>(ctx: C, src: Source, prefix: String, verb: String) ! AbiError {
     let jobs = try Jobs.of(ctx)
     var options = List<String>()
     for (name, def) in (try Catalog.of(ctx)).worlds {
-        if not name.starts_with(prefix) or jobs.opening.contains(name) or jobs.closing.contains(name) { continue }
+        if jobs.opening.contains(name) or jobs.closing.contains(name) { continue }
+        if def.hidden and verb == "tp" { continue }
         if let p = src.player() {
             if not (try allowed(ctx, p, name)) { continue }
         }
@@ -281,116 +350,16 @@ fn complete<C: TickCtx + LiveCtx + Ctx>(ctx: C, src: Source, prefix: String, ver
         if status != 0 and status != STATUS_NOT_FOUND { fail AbiError { code: status } }
         let loaded = status == 0
         let include = if verb == "load" { not loaded } else if verb == "unload" { loaded or def.enabled } else { loaded }
-        if include { options.push(name.copy()) }
-    }
-    try suggest(ctx, options)
-}
-
-pub fn open_world(ctx: GlobalCtx, name: String) -> Text ! Text {
-    var catalog = try Catalog.of(ctx)
-    let def = catalog.worlds.remove(name) else fail Text.plain("Unknown world.")
-    if let ok(_) = ctx.world_by_name("worlds:{name}") { fail Text.plain("{name} is already open.") }
-    return try queue(ctx, name, def, mut catalog)
-}
-
-pub fn unload(ctx: GlobalCtx, name: String) -> Text ! Text {
-    var catalog = try Catalog.of(ctx)
-    if not catalog.worlds.contains(name) { fail Text.plain("Unknown world.") }
-    var jobs = try Jobs.of(ctx)
-    try idle(jobs, name)
-    let world = match ctx.world_by_name("worlds:{name}") {
-        ok(w) => w,
-        err(e) => {
-            if e.code != STATUS_NOT_FOUND { fail Text.plain("Lookup failed: {e.name()}.") }
-            // An unsuccessful open can leave an enabled definition with no handle.
-            catalog.worlds[name].enabled = false
-            try catalog.put(ctx)
-            return Text.plain("{name} is offline. Automatic opening disabled.")
-        },
-    }
-    for player in try ctx.server_players() {
-        if player.world == world.raw { fail Text.plain("{name} is occupied. Have everyone leave first.") }
-    }
-    // Only the poller drives the save, including its first call.
-    jobs.closing.insert(name.copy(), world.raw)
-    try jobs.put(ctx)
-    return Text.plain("Requested save and unload of {name}. Check /worlds list.")
-}
-
-@command("worlds list", requires: "worlds.list", help: "Show managed worlds and their status.")
-pub fn listing(ctx: GlobalCtx, src: Source) -> Text ! Text {
-    let catalog = try Catalog.of(ctx)
-    let jobs = try Jobs.of(ctx)
-    var lines = List<String>()
-    for (name, def) in catalog.worlds {
-        if let p = src.player() {
-            if not (try allowed(ctx, p, name)) { continue }
-        }
-        let state = if jobs.opening.contains(name) { "opening" }
-            else if jobs.closing.contains(name) { "saving" }
-            else if let ok(_) = ctx.world_by_name("worlds:{name}") { "ready" }
-            else if def.enabled { "unavailable" } else { "offline" }
-        lines.push("{name} ({def.preset}) - {state}")
-    }
-    if lines.is_empty() { return Text.plain("No accessible worlds.") }
-    return Text.plain(lines.join("\n"))
-}
-
-@on("server_started")
-pub fn startup(ctx: GlobalCtx, _event: Event) ! AbiError {
-    // A hot restart can carry session data across processes.
-    let prior = try Jobs.of(ctx)
-    try (Jobs { generation: prior.generation + 1 }).put(ctx)
-}
-
-@every(ticks: 1)
-pub fn poll(ctx: GlobalCtx) ! AbiError {
-    var jobs = try Jobs.of(ctx)
-    if jobs.started and jobs.opening.is_empty() and jobs.closing.is_empty() { return }
-    var catalog = try Catalog.of(ctx)
-    if not jobs.started {
-        for (name, def) in catalog.worlds {
-            if not def.enabled or jobs.opening.contains(name) or jobs.closing.contains(name) { continue }
-            if let ok(_) = ctx.world_by_name("worlds:{name}") { continue }
-            match start(ctx, name, def) {
-                ok(raw) => jobs.opening.insert(name.copy(), raw),
-                err(e) => try ctx.log(LOG_LEVEL_WARN, "Cannot restore {name}: {e.name()}"),
+        if include and name.starts_with(prefix) { options.push(name.copy()) }
+        if include and verb == "tp" {
+            for (label, _) in def.anchors {
+                let item = "{name}.{label}"
+                if item.starts_with(prefix) { options.push(item) }
             }
         }
-        jobs.started = true
-        try jobs.put(ctx)
-        return
+        if include and verb == "tp" and not def.alias.is_empty() and def.alias.starts_with(prefix) { options.push(def.alias.copy()) }
     }
-
-    var finished = List<String>()
-    for (name, raw) in jobs.opening {
-        match ctx.world_open_state(World { raw: raw }) {
-            ok(WORLD_OPEN_STATE_PENDING) => continue,
-            ok(WORLD_OPEN_STATE_READY) => try ctx.log(LOG_LEVEL_INFO, "{name} is ready."),
-            _ => try ctx.log(LOG_LEVEL_WARN, "{name} failed to open. Check the server log and retry /worlds load {name}."),
-        }
-        finished.push(name.copy())
-    }
-    for name in finished { _ = jobs.opening.remove(name) }
-
-    // Only a confirmed save may disable the next startup open.
-    var closed = List<String>()
-    var changed = false
-    for (name, raw) in jobs.closing {
-        if let err(e) = ctx.world_unload(World { raw: raw }, true) {
-            if e.code == STATUS_PENDING { continue }
-            let why = if e.code == STATUS_CONFLICT { "occupied or busy" } else { e.name() }
-            try ctx.log(LOG_LEVEL_WARN, "Cannot unload {name}: {why}.")
-        } else {
-            catalog.worlds[name].enabled = false
-            changed = true
-            try ctx.log(LOG_LEVEL_INFO, "Saved and unloaded {name}.")
-        }
-        closed.push(name.copy())
-    }
-    if changed { try catalog.put(ctx) }
-    for name in closed { _ = jobs.closing.remove(name) }
-    if not closed.is_empty() or not finished.is_empty() { try jobs.put(ctx) }
+    try suggest(ctx, options)
 }
 
 @save(per: Owner.Player)
@@ -404,6 +373,10 @@ pub struct Trip {
     pub origin: Place = Place()
     pub nether: bool = false
     pub returning: bool = false
+    pub exact: bool = false
+    pub sent: bool = false
+    pub position: bool = false
+    pub paid: bool = false
     pub step: i32 = 0
     pub deadline: i64 = 0
     pub request: i64 = 0
@@ -425,7 +398,7 @@ fn begin(ctx: RegionCtx, p: Player, trip: mut Trip) -> Text ! Text {
     if not (try destination(ctx, p, trip.target.world)) { fail Text.plain("Access denied.") }
     let ok(world) = ctx.world_by_name(trip.target.world) else fail Text.plain("Destination unavailable. Check /worlds list.")
     let here = try ctx.player_location(p)
-    if here.world == world.raw and not trip.returning { fail Text.plain("Already in that world.") }
+    if here.world == world.raw and not trip.returning and not trip.exact { fail Text.plain("Already in that world.") }
     trip.origin.world = try ctx.world_name(World { raw: here.world })
     trip.deadline = now + 240
     try schedule_check(ctx, p, trip)
@@ -434,19 +407,135 @@ fn begin(ctx: RegionCtx, p: Player, trip: mut Trip) -> Text ! Text {
 
 pub fn travel(ctx: RegionCtx, src: Source, name: String) -> Text ! Text {
     let p = src.player() else fail Text.plain("Players only.")
+    if name.starts_with("p:") or name.starts_with("e:") {
+        // Direct function calls skip the command attribute's permission check.
+        if not (try PositionPermission.check(ctx, p)) { fail Text.plain("Requires worlds.position.") }
+        if name.starts_with("p:") { return try meet(ctx, src, name[2..].copy()) }
+        let parts = name[2..].split(":")
+        if parts.len() != 4 { fail Text.plain("Use e:world:x:y:z.") }
+        let x = i32.parse(parts[1]) else fail Text.plain("Invalid X.")
+        let y = i32.parse(parts[2]) else fail Text.plain("Invalid Y.")
+        let z = i32.parse(parts[3]) else fail Text.plain("Invalid Z.")
+        return try position(ctx, src, parts[0], x, y, z)
+    }
+    return try visit(ctx, p, name, false)
+}
+
+fn visit(ctx: RegionCtx, p: Player, input: String, sent: bool) -> Text ! Text {
     let catalog = try Catalog.of(ctx)
-    let def = catalog.worlds.find(name) else fail Text.plain("Unknown world.")
+    let (name, label) = try destination_parts(catalog, input)
+    let def = catalog.worlds[name].copy()
     try idle(try Jobs.of(ctx), name)
-    var trip = Trip { target: Place { world: "worlds:{name}" }, nether: def.preset == "nether" }
+    var trip = Trip { target: Place { world: "worlds:{name}" }, nether: def.preset == "nether", sent: sent }
+    if not label.is_empty() {
+        trip.target = def.anchors[label].copy()
+        trip.exact = true
+    } else if let at = def.spawn {
+        trip.target = at.copy()
+        trip.exact = true
+    }
     return try begin(ctx, p, mut trip)
 }
 
-@command("worlds back", requires: "worlds.back", help: "Return to your previous departure block.")
+@command("worlds spawn", aliases: "mv spawn,mvspawn", requires: "worlds.teleport", help: "Travel to this world's saved spawn.")
+pub fn spawn(ctx: RegionCtx, src: Source, name: String = "") -> Text ! Text {
+    let p = src.player() else fail Text.plain("Players only.")
+    if not name.is_empty() { return try visit(ctx, p, name, false) }
+    let id = try ctx.world_name(World { raw: (try ctx.player_location(p)).world })
+    if not id.starts_with("worlds:") { fail Text.plain("Stand in a managed world.") }
+    return try visit(ctx, p, id[7..].copy(), false)
+}
+
+fn destination_parts(catalog: Catalog, input: String) -> (String, String) ! Text {
+    let parts = if input.starts_with("w:") or input.starts_with("a:") { input[2..].split(".") } else { input.split(".") }
+    if input.starts_with("a:") and parts.len() != 2 { fail Text.plain("Use a:world.anchor.") }
+    if parts.len() > 2 or parts.is_empty() { fail Text.plain("Use a world or world.anchor.") }
+    let key = try resolve(catalog, parts[0])
+    if parts.len() == 1 { return (key, String()) }
+    if not catalog.worlds[key].anchors.contains(parts[1]) { fail Text.plain("Unknown anchor.") }
+    return (key, parts[1].copy())
+}
+
+fn send_target(ctx: GlobalCtx, name: String) -> (String, String) ! Text {
+    let (key, label) = try destination_parts(try Catalog.of(ctx), name)
+    _ = try ready(ctx, key)
+    let target = if label.is_empty() { key.copy() } else { "{key}.{label}" }
+    return (key, target)
+}
+
+@command("worlds send", aliases: "mv send,mvsend", requires: "worlds.send", help: "Send an online player to an accessible destination.")
+pub fn send_player(ctx: GlobalCtx, player: String, name: String) -> Text ! Text {
+    let p = try ctx.player_by_name(player)
+    let (_, target) = try send_target(ctx, name)
+    try (Transfer { player: p.raw, target: target.copy() }).send(ctx, To.Player(p), Delivery())
+    return Text.plain("Requested travel for {player} to {target}.")
+}
+
+@command("worlds evacuate", aliases: "mv evacuate,mvevacuate", requires: "worlds.send", help: "Request travel for everyone in a world before maintenance.")
+pub fn evacuate(ctx: GlobalCtx, origin: String, name: String) -> Text ! Text {
+    let w = try ready(ctx, origin)
+    let (key, target) = try send_target(ctx, name)
+    if key == origin { fail Text.plain("Choose another world.") }
+    let limit = (try Catalog.of(ctx)).worlds[key].limit
+    let players = try ctx.server_players()
+    if limit > 0 {
+        let to = try ctx.world_by_name("worlds:{key}")
+        var total: i32 = 0
+        for person in players {
+            if person.world == to.raw or (person.world == w.raw and not (try IgnoreLimit.check(ctx, Player { raw: person.player }))) { total += 1 }
+        }
+        if total > limit { fail Text.plain("Not enough space for everyone.") }
+    }
+    var sent: i32 = 0
+    var failed: i32 = 0
+    // Each player still runs their own admission and safety checks. Saving
+    // the source must remain a separate action after everyone has left.
+    for person in players {
+        if person.world != w.raw { continue }
+        let request = Transfer { player: person.player, target: target.copy() }
+        match request.send(ctx, To.Player(Player { raw: person.player }), Delivery()) {
+            ok => sent += 1,
+            err(_) => failed += 1,
+        }
+    }
+    return Text.plain("Queued {sent} trips, {failed} dispatch failures. Verify /worlds who {origin} before unloading.")
+}
+
+@command("worlds meet", aliases: "mv meet,mvmeet", requires: "worlds.position", help: "Travel to an online player's current managed block.")
+pub fn meet(ctx: RegionCtx, src: Source, player: String) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Players only.")
+    let target = try ctx.player_by_name(player)
+    for person in try ctx.server_players() {
+        if person.player != target.raw { continue }
+        let id = try ctx.world_name(World { raw: person.world })
+        if not id.starts_with("worlds:") { break }
+        let at = Place { world: id.copy(), x: person.x, y: person.y, z: person.z }
+        var trip = Trip { target: at, position: true, exact: true }
+        return try begin(ctx, p, mut trip)
+    }
+    fail Text.plain("Target must be in a managed world.")
+}
+
+@message(region: "deliver")
+pub struct Transfer {
+    player: u64
+    target: String
+}
+
+pub fn deliver(ctx: RegionCtx, transfer: Transfer) ! AbiError {
+    let p = Player { raw: transfer.player }
+    match visit(ctx, p, transfer.target, true) {
+        ok(t) => try tell(ctx, p, t),
+        err(t) => try tell(ctx, p, t),
+    }
+}
+
+@command("worlds back", aliases: "mv back,mvback", requires: "worlds.back", help: "Return to your previous departure block.")
 pub fn back(ctx: RegionCtx, src: Source) -> Text ! Text {
     let p = src.player() else fail Text.plain("Players only.")
     let previous = try Previous.of(ctx, p)
     let to = previous.place else fail Text.plain("No previous trip.")
-    var trip = Trip { target: to.copy(), returning: true }
+    var trip = Trip { target: to.copy(), returning: true, exact: true }
     return try begin(ctx, p, mut trip)
 }
 
@@ -460,7 +549,7 @@ pub fn check(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let p = try ctx.player_by_uuid(Uuid.read(captures, 0))
     var trip = try Trip.of(ctx, p)
     let jobs = try Jobs.of(ctx)
-    if trip.request != 0 or trip.deadline == 0 or trip.generation != jobs.generation { return }
+    if trip.paid or trip.request != 0 or trip.deadline == 0 or trip.generation != jobs.generation { return }
     if trip.target.world.starts_with("worlds:") and jobs.closing.contains(trip.target.world[7..].copy()) {
         try cancel(ctx, p, "Destination is closing.")
         return
@@ -469,7 +558,7 @@ pub fn check(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let ok(world) = ctx.world_by_name(trip.target.world) else { try cancel(ctx, p, "Destination closed."); return }
     let here = try ctx.player_location(p)
     let from = try ctx.world_name(World { raw: here.world })
-    let permitted = if trip.returning { try BackPermission.check(ctx, p) } else { try TeleportPermission.check(ctx, p) }
+    let permitted = if trip.position { try PositionPermission.check(ctx, p) } else if trip.sent { true } else if trip.returning { try BackPermission.check(ctx, p) } else { try TeleportPermission.check(ctx, p) }
     if from != trip.origin.world or not permitted or not (try destination(ctx, p, trip.target.world)) {
         try cancel(ctx, p, "Trip cancelled."); return
     }
@@ -477,10 +566,10 @@ pub fn check(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     // Try the origin chunk first, then sample land farther out if it's ocean.
     let sites: List<i32> = [2, 66, -62, 194, -190, 514, -510, 1026, -1022]
     let bands = if trip.nether { 11 } else { 1 }
-    let x = if trip.returning { i32.saturate(trip.target.x.floor()) } else { sites[usize.wrap(trip.step / bands)] }
-    let z = if trip.returning { i32.saturate(trip.target.z.floor()) } else { 2 }
+    let x = if trip.exact { i32.saturate(trip.target.x.floor()) } else { sites[usize.wrap(trip.step / bands)] }
+    let z = if trip.exact { i32.saturate(trip.target.z.floor()) } else { 2 }
     let y = i32.saturate(trip.target.y.floor())
-    let spot = match search(ctx, world, trip.nether, trip.returning, x, y, z, trip.step % bands) {
+    let spot = match search(ctx, world, trip.nether, trip.exact, x, y, z, trip.step % bands) {
         ok(found) => found,
         err(e) => {
             if e.code != STATUS_PENDING { try cancel(ctx, p, "Landing check failed: {e.name()}."); return }
@@ -493,13 +582,27 @@ pub fn check(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let found = spot else {
         trip.step += 1
         let limit = bands * i32.wrap(sites.len())
-        if trip.returning or trip.step >= limit { try cancel(ctx, p, "No safe landing found."); return }
+        if trip.exact or trip.step >= limit { try cancel(ctx, p, "No safe landing found."); return }
         try schedule_check(ctx, p, trip); return
     }
     var to = found
     to.yaw = trip.target.yaw
     to.pitch = trip.target.pitch
     trip.origin = Place { world: from.copy(), x: here.x, y: here.y, z: here.z, yaw: here.yaw, pitch: here.pitch }
+    if here.world != world.raw and not trip.sent {
+        if let d = try managed(ctx, world) {
+            if d.fee > 0 and not (try FreeTravel.check(ctx, p)) {
+                if let err(e) = ctx.player_teleport_cost_points(p, to, d.fee) {
+                    try cancel(ctx, p, "Cannot pay {d.fee} XP: {e.name()}.")
+                    return
+                }
+                trip.paid = true
+                trip.deadline = (try ctx.server_tick()) + 200
+                try trip.put(ctx, p)
+                return
+            }
+        }
+    }
     trip.request = match ctx.player_teleport_request(p, to) {
         ok(request) => request,
         err(e) => {
@@ -545,11 +648,12 @@ pub fn notify(ctx: RegionCtx, notice: Notice) ! AbiError {
     try tell(ctx, player, Text.plain(line))
 }
 
-@on_reload
-pub fn reload(ctx: GlobalCtx, _previous: String) ! AbiError {
-    // The host drops the old tasks and result callbacks. Invalidate their
-    // pending trips without needing the player directory during reload.
-    var jobs = try Jobs.of(ctx)
-    jobs.generation += 1
-    try jobs.put(ctx)
+@command("worlds position", aliases: "mv position,mvposition", requires: "worlds.position", help: "Travel to a safe block in a managed world.")
+pub fn position(ctx: RegionCtx, src: Source, name: String, x: i32, y: i32, z: i32) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Players only.")
+    if x < -29999984 or x > 29999984 or z < -29999984 or z > 29999984 { fail Text.plain("Outside world limits.") }
+    let target = try resolve(try Catalog.of(ctx), name)
+    try idle(try Jobs.of(ctx), target)
+    var trip = Trip { target: Place { world: "worlds:{target}", x: f64(x), y: f64(y), z: f64(z) }, position: true, exact: true }
+    return try begin(ctx, p, mut trip)
 }

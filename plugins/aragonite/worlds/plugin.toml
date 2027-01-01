@@ -1,15 +1,16 @@
 id = "worlds"
 name = "Aragonite"
-version = "0.3.0"
-api_version = "1.170"
+version = "0.4.0"
+api_version = "1.187"
 capabilities = ["commands", "persistence", "dynamic_worlds", "world_write", "events", "player_admin"]
 
 [directory]
-summary = "Create named worlds with independent seeds, reopen them on startup and let players travel between them with a return command."
+source = "https://github.com/morsznetik/calcite-plugins/tree/main/plugins/aragonite"
+summary = "Manage extra worlds on Calcite with safe travel, permission checks, named destinations, per-world settings and snapshots."
 category = "world"
 tags = ["worlds", "teleport", "management", "multiverse"]
 description_file = "assets/description.md"
-notes = "Adds permission-aware world completion, private world defaults and access checks on join, world change and respawn."
+notes = "Requires Calcite API 1.187. Adds first-join placement, login admission, /mv aliases, fixed biomes, flat layers, template regions, spawn retention and world policies. Set a safe welcome spawn before upgrading. Review shared inventory and file operation safeguards."
 
 [[directory.compatibility]]
 mc_version = "26.4.1"

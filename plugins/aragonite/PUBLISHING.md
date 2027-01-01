@@ -1,13 +1,13 @@
 # Publishing Aragonite
 
-The local build is private. No Aragonite project, release or media has been submitted. Upload can publish immediately for a verified creator. Obtain explicit authorization before creating a draft, publishing source or sending an upload.
+Obtain explicit authorization before sending any changes to the store or public repository.
 
 ## Prepare the listing
 
-1. Recheck `https://calcitemc.com/api/v1/listings?limit=100` and follow any next page. On 2027-01-01, none of 55 public listings used `worlds`. A public search cannot confirm private drafts or reserve an ID. If someone owns it, stop before changing the ID. It is also the save namespace.
+1. Verify ownership of the existing `worlds` listing and confirm its latest version. Preserve the ID, which is also the save namespace.
 2. Review `worlds/plugin.toml`, `worlds/assets/description.md` and `CHANGELOG.md`. This is an original plugin. The SDK notice applies to the SDK. No public licensing decision has been made for the plugin. Choose terms before distributing the source.
-3. When the shared repository is public, add its HTTPS URL as `source` inside `[directory]` in the manifest and as `repository` in the draft. The local package omits the URL. Repack and repeat installation tests and checksums after any edit. Keep the version aligned in the manifest, Calx package and plugin declaration. Use a new version after an approved release.
-4. Inspect the two libraries, SDK notice, description and manifest with `unzip -l worlds.calcite`. Use the host packer, never a generic ZIP writer. Compute `sha256sum worlds.calcite`. The current package is below the 50 MiB MCP limit.
+3. Verify that the manifest source URL and project repository point at the public Aragonite source. Repack and repeat installation tests and checksums after any edit. Keep the version aligned in the manifest, Calx package and plugin declaration. Use a new version after an approved release.
+4. Inspect the native libraries, `plugin.wasm`, SDK notice, description and manifest with `unzip -l worlds.calcite`. Use the host packer, never a generic ZIP writer. Compute `sha256sum worlds.calcite`. The current package is below the 50 MiB MCP limit.
 
 ## Creator Studio or MCP
 

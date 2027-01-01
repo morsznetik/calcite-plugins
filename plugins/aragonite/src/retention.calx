@@ -1,0 +1,32 @@
+module retention
+
+import lifecycle.{Catalog, Jobs}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, STATUS_BUDGET_EXCEEDED}
+import calcite.attrs.{every, on}
+import calcite.kit.{Event}
+import calcite.terrain.{TerrainChunk, TerrainResult, TerrainStatus, request}
+
+// Renew only the explicit spawn chunk. The host normally holds it for
+// twenty ticks. Closing worlds must be allowed to shed their tickets.
+@every(ticks: 10)
+pub fn keep_spawn(ctx: GlobalCtx) ! AbiError {
+    let jobs = try Jobs.of(ctx)
+    let catalog = try Catalog.of(ctx)
+    for (name, d) in catalog.worlds {
+        if not d.keep_spawn or jobs.opening.contains(name) or jobs.closing.contains(name) { continue }
+        let at = d.spawn else continue
+        let ok(w) = ctx.world_by_name("worlds:{name}") else continue
+        let chunk = TerrainChunk { x: i32.saturate((at.x / 16.0).floor()), z: i32.saturate((at.z / 16.0).floor()) }
+        if let err(e) = request(ctx, w, [chunk], renew: true) {
+            if e.code != STATUS_BUDGET_EXCEEDED { fail e }
+        }
+    }
+}
+
+@on("terrain_result")
+pub fn retained(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try TerrainResult.read(e)
+    if result.chunks[0].status == TerrainStatus.Expired {
+        try ctx.log(LOG_LEVEL_WARN, "Spawn chunk request expired for world handle {result.world.raw}.")
+    }
+}
