@@ -1,10 +1,10 @@
-# Aragonite 0.4.0
+# Aragonite 0.5.0
 
 Aragonite manages additional Anvil worlds on one Calcite server. Each world has its own travel permissions, destinations and gameplay settings. Players share inventory and progression. **Anyone granted creative in a shared world can carry items back to survival.** Use separate servers for untrusted creative access.
 
 ## Install
 
-1. Use Minecraft 26.4.1 (protocol 779) and Calcite API 1.187 or later. This release targets [c0a426f9](https://github.com/ellipog/calcite/commit/c0a426f9bca0725d4290d3342ae35f7ec4cc9b2b). No client mod is required.
+1. Use Minecraft 26.4.1 (protocol 779) and Calcite API 1.190 or later. This release targets [03ea4ac2](https://github.com/ellipog/calcite/commit/03ea4ac2963d29870566ea5790abbb6a624041f4). No client mod is required.
 2. Verify the release with `sha256sum -c SHA256SUMS` in the directory containing both downloads. Native plugins run directly in the server process. Back up the entire save and its plugin data together.
 3. With the server stopped, copy the intact archive to `plugins/worlds.calcite`. Keep other copies and loose plugin files outside `plugins/`. Leave the host on Anvil storage.
 4. If strict mode is enabled, add `worlds` to the existing comma-separated trust list in `calcite.properties` after reviewing the code. A minimal strict installation has these settings.
@@ -103,11 +103,17 @@ Only players with no saved data or previous visit are routed. A missing spawn, i
 | `clone <template> <name> [overworld/nether/end]` | `worlds.backup` | Copy an offline template with the selected base world's generator and seed. Defaults to Overworld. |
 | `regenerate <original> <new-name> [seed]` | `worlds.create` | Generate a fresh world beside the original. Only generation settings carry over. |
 | `snapshot <name> <name>` | `worlds.backup` | Close and replace the world's single snapshot. |
+| `copy <original> <new-name>` | `worlds.backup` | Copy the latest snapshot to a fresh name with the original generator settings. Players need access to both names. |
+| `reset <name> <name>` | `worlds.destroy` | Save and unload an empty world, overwrite its snapshot and regenerate terrain in place. Load again after completion. |
 | `rollback <name> <name>` | `worlds.destroy` | Replace current files with the snapshot. |
 | `remove <name> <name>` | `worlds.destroy` | Forget an offline definition and leave files in place. |
 | `delete <name> <name>` | `worlds.destroy` | Permanently delete the managed world and snapshot. |
 
 **Back up before file operations.** Players first request the action with one name, then repeat the exact canonical name twice in the second command within 600 ticks. For example, run `/mvsnapshot plaza`, then `/mvsnapshot plaza plaza`. Console and RCON use the second form directly. Snapshot, rollback and delete require an open, empty, idle world created by Calcite. Wait for the completion log before issuing another command. Load a closed snapshot or restored world with `/worlds load`. Rollback restores world files only. Player and plugin records, settings, anchors and return points remain separate. Remove routes referencing a world before deleting or forgetting it.
+
+Reset uses the same confirmation flow as deletion. It leaves the managed settings and coordinates in place. Verify that old spawns and anchors are still safe before admitting players. Rollback restores the pre-reset snapshot. Make an independent backup first.
+
+Copy uses the last completed snapshot, even if the original has since reopened. The destination has its own access rules. Restrict its name before copying private terrain. Calcite refuses snapshots with pinned generators. A failed copy retains its source in `/worlds info` and prevents replacing or deleting the source snapshot. Retry with load or forget the failed destination with remove. Never retarget an existing save.
 
 Set `world-templates=templates` in `calcite.properties` and stage an offline dimension under `templates/example/`. The host copies region, entities, poi and data into a fresh destination. Neither player files nor level.dat are imported. Match the original generator and seed to avoid seams. Templates are ignored if the destination folder already exists. Never copy a live save.
 
@@ -218,7 +224,17 @@ Presets pair the dimension types `minecraft:overworld`, `minecraft:the_nether` a
 "worlds:quarry" = "example_provider"
 ```
 
-An override requires a matching claim. Released Beta 0.11.3 only targets vanilla dimensions. A separate experimental provider build was tested with named dynamic dimensions. It is not bundled. Avoid changing providers on existing saves.
+Run `/worlds target quarry example_provider` with `worlds.create` to preview this entry for a new world. The command writes nothing. Configure the provider to claim `worlds:quarry`, merge the entry into the existing table, restart and verify the provider loaded before creating the world. Calcite ignores a pin without a matching claim. Check the log before allowing travel. The base preset shown by `/worlds info` is separate from the provider.
+
+After a clean save, inspect Calcite's recorded generation history from the Aragonite source directory with Python and uv.
+
+```sh
+uv run --with nbtlib python tools/generators.py /srv/calcite/world --expect quarry=example_provider
+```
+
+Repeat `--expect` for additional destinations. The read-only check requires a saved terrain replacement for each expected name. A wrapper, missing history or a different provider fails the check. A vanilla-only save can have no history file. Keep the provider, config and history with the save. Changing an override cannot safely migrate generated terrain.
+
+Beta173 0.11.4 claims only the vanilla Overworld and Nether. A separate experimental provider with explicit named targets worked in testing. No Beta plugin is bundled. A provider claiming only vanilla IDs cannot generate a named world through a pin or mirror.
 
 ## Build and verify
 

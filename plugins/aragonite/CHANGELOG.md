@@ -1,3 +1,9 @@
+# 0.5.0
+
+- Require Calcite API 1.190. Preview named dimension pins with `/worlds target` and check saved terrain providers with `tools/generators.py`.
+- Copy an unpinned snapshot to a fresh world with `/worlds copy`. A failed copy keeps its source for retry.
+- Regenerate an empty managed world in place with `/worlds reset`. This replaces the existing snapshot. Back up first and review who has `worlds.destroy`.
+
 # 0.4.0
 
 - Require Calcite API 1.187. Route true first joins before placement and check access and capacity at final admission. Set an explicit safe spawn for the welcome world. Add flat recipes, fixed biomes, structure selection, partial template clones and spawn chunk retention.

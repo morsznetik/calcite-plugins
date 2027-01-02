@@ -1,7 +1,7 @@
 id = "worlds"
 name = "Aragonite"
-version = "0.4.0"
-api_version = "1.187"
+version = "0.5.0"
+api_version = "1.190"
 capabilities = ["commands", "persistence", "dynamic_worlds", "world_write", "events", "player_admin"]
 
 [directory]
@@ -10,7 +10,7 @@ summary = "Manage extra worlds on Calcite with safe travel, permission checks, n
 category = "world"
 tags = ["worlds", "teleport", "management", "multiverse"]
 description_file = "assets/description.md"
-notes = "Requires Calcite API 1.187. Adds first-join placement, login admission, /mv aliases, fixed biomes, flat layers, template regions, spawn retention and world policies. Set a safe welcome spawn before upgrading. Review shared inventory and file operation safeguards."
+notes = "Requires Calcite API 1.190. Adds generator target planning, saved generator checks in the source tools, snapshot copies and confirmed in-place regeneration. Providers must claim named dimensions before startup. Back up before reset, which replaces the existing snapshot."
 
 [[directory.compatibility]]
 mc_version = "26.4.1"

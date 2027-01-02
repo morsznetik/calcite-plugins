@@ -1,5 +1,7 @@
 module lifecycle
 
+import access.{allowed}
+
 import policy.{Definition, valid, preset_ok}
 import std.nbt.{Tag}
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_UNSUPPORTED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY, World}
@@ -67,6 +69,7 @@ fn start(ctx: GlobalCtx, name: String, def: Definition) -> u64 ! AbiError {
         settings.insert("biome", Tag.String("minecraft:{def.biome}"))
     }
     if not def.source.is_empty() { settings.insert("source", Tag.String(def.source.copy())) }
+    if not def.snapshot_from.is_empty() { settings.insert("snapshot", Tag.String("worlds:{def.snapshot_from}")) }
     if not def.source_area.is_empty() { settings.insert("source_area", Tag.IntArray(def.source_area.copy())) }
     return (try ctx.world_create("worlds:{name}", to_bytes(Tag.Compound(settings)))).raw
 }
@@ -194,6 +197,7 @@ pub fn unload(ctx: GlobalCtx, name: String) -> Text ! Text {
 fn file_step(ctx: GlobalCtx, w: World, operation: String) ! AbiError {
     match operation {
         "snapshot" => try ctx.world_snapshot(w),
+        "reset" => try ctx.world_regenerate(w),
         "rollback" => try ctx.world_rollback(w),
         "delete" => try ctx.world_delete(w),
         "unload" => try ctx.world_unload(w, true),
@@ -230,6 +234,10 @@ fn file_job(ctx: GlobalCtx, src: Source, name: String, operation: String, confir
         try Confirmation.clear(ctx, p)
     }
     if name != confirm { fail Text.plain("Repeat the canonical world name to confirm {operation}.") }
+    // Keep a pending copy's input stable until it opens or is forgotten.
+    for (key, def) in catalog.worlds {
+        if def.snapshot_from == name { fail Text.plain("Resolve the pending snapshot copy to {key} first.") }
+    }
     if operation == "remove" or operation == "delete" {
         for (key, def) in catalog.worlds {
             if key != name and (def.excluded.contains(name) or def.respawn == name or def.nether == name or def.end == name or def.overworld == name) {
@@ -254,6 +262,11 @@ fn file_job(ctx: GlobalCtx, src: Source, name: String, operation: String, confir
     jobs.closing.insert(name.copy(), Closing { raw: w.raw, operation: operation.copy() })
     try jobs.put(ctx)
     return Text.plain("Queued {operation} for {name}. Check the log for completion before loading.")
+}
+
+@command("worlds reset", aliases: "mv reset,mvreset", requires: "worlds.destroy", help: "Replace the snapshot and regenerate an empty world in place. Repeat its name to confirm.")
+pub fn reset(ctx: GlobalCtx, src: Source, name: String, confirm: String = "") -> Text ! Text {
+    return try file_job(ctx, src, name, "reset", confirm)
 }
 
 @command("worlds snapshot", aliases: "mv snapshot,mvsnapshot", requires: "worlds.backup", help: "Close and replace the single snapshot. Players request first, then repeat name to confirm.")
@@ -284,13 +297,30 @@ pub fn template(ctx: GlobalCtx, name: String, source: String, preset: String, se
 
 @command("worlds regenerate", aliases: "mv regenerate,mvregenerate", requires: "worlds.create", help: "Generate fresh terrain under a new name. The old world stays intact.")
 pub fn regenerate(ctx: GlobalCtx, original: String, name: String, seed: i64? = none) -> Text ! Text {
+    return try derive_world(ctx, original, name, seed, false)
+}
+
+@command("worlds copy", aliases: "mv copy,mvcopy", requires: "worlds.backup", help: "Create a new world from a managed world's latest snapshot.")
+pub fn copy_snapshot(ctx: GlobalCtx, src: Source, original: String, name: String) -> Text ! Text {
+    let key = try resolve(try Catalog.of(ctx), original)
+    if let p = src.player() {
+        if not (try allowed(ctx, p, key)) or not (try allowed(ctx, p, name)) { fail Text.plain("Access denied.") }
+    }
+    return try derive_world(ctx, key, name, none, true)
+}
+
+fn derive_world(ctx: GlobalCtx, original: String, name: String, seed: i64?, copy_saved: bool) -> Text ! Text {
     var catalog = try Catalog.of(ctx)
     if not valid(name) { fail Text.plain("Invalid destination name.") }
     if let ok(_) = resolve(catalog, name) { fail Text.plain("Name or alias in use.") }
-    let d = catalog.worlds[try resolve(catalog, original)].copy()
+    let source = try resolve(catalog, original)
+    try idle(try Jobs.of(ctx), source)
+    let d = catalog.worlds[source].copy()
+    if not d.snapshot_from.is_empty() { fail Text.plain("Finish the source copy first.") }
     if d.inherit and seed != none { fail Text.plain("Inherited generators cannot take a seed.") }
     // Regeneration carries only the generator recipe, never a template or policy.
     let recipe = Definition { preset: d.preset.copy(), seed: seed ?? d.seed, inherit: d.inherit,
+        snapshot_from: if copy_saved { source.copy() } else { String() },
         biome: d.biome.copy(), layers: d.layers.copy(), structures: d.structures }
     return try queue(ctx, name, recipe, mut catalog)
 }
@@ -327,11 +357,18 @@ pub fn poll(ctx: GlobalCtx) ! AbiError {
         return
     }
 
+    var changed = false
     var finished = List<String>()
     for (name, raw) in jobs.opening {
         match ctx.world_open_state(World { raw: raw }) {
             ok(WORLD_OPEN_STATE_PENDING) => continue,
             ok(WORLD_OPEN_STATE_READY) => {
+                // Only consume the one-time input after the host confirms the copy.
+                // A failed attempt must never reopen as blank terrain.
+                if not catalog.worlds[name].snapshot_from.is_empty() {
+                    catalog.worlds[name].snapshot_from = String()
+                    changed = true
+                }
                 if let err(e) = catalog.worlds[name].apply(ctx, World { raw: raw }) {
                     try ctx.log(LOG_LEVEL_WARN, "Cannot apply settings to {name}: {e.name()}")
                 }
@@ -345,7 +382,6 @@ pub fn poll(ctx: GlobalCtx) ! AbiError {
 
     // A failed operation must preserve the previous startup choice.
     var closed = List<String>()
-    var changed = false
     for (name, job) in jobs.closing {
         let operation = job.operation.copy()
         let w = World { raw: job.raw }

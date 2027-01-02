@@ -6,4 +6,6 @@ Run `/worlds create quarry overworld 12345`, wait for `/worlds list` to show rea
 
 Back up your save and plugin data before using snapshot, rollback or deletion. Templates must be prepared offline. Inventory and progression remain shared, including when switching to creative mode. Aragonite uses Calcite commands, permissions and save formats. It does not import Bukkit plugin configurations.
 
-Requires Calcite API 1.187 or later with Anvil storage and dynamic worlds. Set a safe spawn with `/worlds setspawn` before using `welcome_world`. Aragonite checks access and capacity before login completes.
+Plan a new dimension with `/worlds target quarry alpine`. This previews a Calcite provider pin. The terrain plugin must claim `worlds:quarry` at startup. The source package includes a saved generator checker. Use `/worlds copy` for snapshots without generator pins. The confirmed `/worlds reset` operation replaces the last snapshot and regenerates an empty world in place.
+
+Requires Calcite API 1.190 or later with Anvil storage and dynamic worlds. Set a safe spawn with `/worlds setspawn` before using `welcome_world`. Aragonite checks access and capacity before login completes.

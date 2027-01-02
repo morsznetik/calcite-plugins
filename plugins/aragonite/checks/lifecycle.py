@@ -89,7 +89,9 @@ with tempfile.TemporaryDirectory(prefix="aragonite-") as temp:
     else:
         shutil.copyfile(root / "worlds.calcite", package)
     run(directory, [
+        ("mvtarget green alpine", '"worlds:green" = "alpine"'),
         ("mvcreate green amplified -51", "green is ready."),
+        ("mvtarget green other", "Do not retarget existing terrain."),
         ("worlds modify green alias park", "Saved green alias"),
         ("worlds create park", "already exists"),
         ("worlds modify green pvp false", "Saved green pvp"),
@@ -117,6 +119,11 @@ with tempfile.TemporaryDirectory(prefix="aragonite-") as temp:
         ("mv generate ice overworld 27 snowy_plains true default", "ice is ready."),
         ("mvunload ice", "Completed unload for ice."),
         ("worlds snapshot green green", "Completed snapshot for green."),
+        ("mvcopy green museum", "museum is ready."),
+        ("mvinfo museum", "museum  (amplified, seed -51)"),
+        ("mvreset plaza other", "Repeat the canonical world name"),
+        ("mvreset plaza plaza", "Completed reset for plaza."),
+        ("mvload plaza", "plaza is ready."),
     ])
     run(directory, [
         ("mv info plaza", "biome=desert structures=false layers=1*bedrock,4*sandstone"),
@@ -130,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix="aragonite-") as temp:
         ("worlds load green", "green is ready."),
         ("worlds delete green green", "Completed delete for green."),
         ("mvlist", "plaza (flat) - ready"),
-    ], ready=["green", "plaza"])
+    ], ready=["green", "plaza", "museum"])
     assert not (directory / "world/dimensions/worlds/green").exists()
     print("Lifecycle and restart checks passed.")
 

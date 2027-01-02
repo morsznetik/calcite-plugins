@@ -2,6 +2,16 @@
 
 Use a fresh disposable server directory, a locally accepted EULA and the matching vanilla cache. Bind only to loopback. Keep authentication enabled for ordinary clients. The local protocol fixture used an isolated offline server on 127.0.0.1 and never connected to a public game server.
 
+## 0.5.0
+
+Run the lifecycle suite below against Calcite 03ea4ac2 (API 1.190). Linux x64 native and a WASM-only repack passed with LuxPerms 0.2.2 and the 0.3.0 upgrade fixture. Linux ARM64 under QEMU and Windows x64 under Wine loaded and reported ABI 1.190. Windows ARM64 and both macOS libraries received file-format inspection only.
+
+On an isolated server, two test plugins used `@generator` with mask 45 for both `worlds:one` and `worlds:two`. The low generator filled stone to Y 32 and high to Y 64, adding 16 for seed 43. Opposite pins selected low for one (42) and high for two (43). A client landed at Y 32 and 80. The flat control stayed at Y -59. After removing the test overrides and restarting, fresh chunks at X/Z 1600 had the same respective heights. The saved history checker accepted both providers and rejected a reversed expectation.
+
+An occupied reset was refused. After evacuation and reset, the diamond block at 4 -59 4 was absent from the new terrain and present in the snapshot copy. After rollback and restart both worlds retained it. Calcite refused to copy a pinned snapshot. The pending copy blocked reset until the failed definition was removed.
+
+Beta173 0.11.4 kept its vanilla claims while a named noise world and flat control remained separate across restart. A separate experimental named-target Beta build produced repeatable landings at Y 68 and 115 in the Overworld and Nether targets with seed 42. The control stayed at -59. This test does not validate the marketplace 0.12.0 package or terrain fidelity.
+
 ## 0.4.0
 
 From this directory, build the package, then run the test below. Supply a fixture directory containing an already accepted `eula.txt` and the matching `cache/vanilla-26.4.1.data`. It copies only those files and the local package. Port 28741 on loopback must be free. It removes its temporary save on exit.

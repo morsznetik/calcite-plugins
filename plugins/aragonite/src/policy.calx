@@ -31,6 +31,7 @@ pub struct Definition {
     pub seed: i64 = 0
     pub enabled: bool = false
     pub source: String = ""
+    pub snapshot_from: String = ""
     pub source_area: List<i32> = []
     pub inherit: bool = false
     pub alias: String = ""

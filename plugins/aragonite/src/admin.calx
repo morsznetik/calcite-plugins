@@ -16,6 +16,8 @@ pub fn inspect_world(ctx: GlobalCtx, name: String) -> Text ! Text {
     var lines = List<String>()
     let seed = if d.inherit { String("inherited") } else { "seed {d.seed}" }
     lines.push("{name} {d.alias} ({d.preset}, {seed}) {d.description}")
+    lines.push("Generator target: worlds:{name}")
+    if not d.snapshot_from.is_empty() { lines.push("Pending snapshot copy from {d.snapshot_from}") }
     lines.push("autoload={d.automatic()} limit={d.limit} xp={d.fee} mode={d.mode} hunger={d.hunger} regen={d.regen} autoheal={d.autoheal}")
     lines.push("respawn={d.respawn} nether={d.nether} end={d.end} overworld={d.overworld} template={d.source}")
     if let on = d.structures {
@@ -232,7 +234,7 @@ fn standing(ctx: GlobalCtx, src: Source) -> (String, Place) ! Text {
 
 @command("worlds help", aliases: "mv help,mvhelp,mv", requires: "worlds.list", help: "List Aragonite commands.")
 pub fn help_worlds(_ctx: GlobalCtx) -> Text {
-    return Text.plain("Aragonite 0.4.0\nTravel: version, list, tp <world[.anchor]>, anchors <world>, spawn, back, coords\nStaff: info, who, check, send, evacuate, meet, position, anchor, setspawn, modify, copyrules, meta, gamerule, border, weather, time, purge\nFiles: generators, create, generate, templates, import, clone, clonearea, regenerate, load, unload, snapshot, rollback, remove, delete")
+    return Text.plain("Aragonite 0.5.0\nTravel: version, list, tp <world[.anchor]>, anchors <world>, spawn, back, coords\nStaff: info, who, check, send, evacuate, meet, position, anchor, setspawn, modify, copyrules, meta, gamerule, border, weather, time, purge\nFiles: generators, target, create, generate, templates, import, clone, clonearea, regenerate, load, unload, snapshot, copy, reset, rollback, remove, delete")
 }
 
 @command("worlds version", aliases: "mv version,mvversion", requires: "worlds.list", help: "Show the plugin and running Calcite API versions.")
@@ -241,7 +243,14 @@ pub fn version(ctx: GlobalCtx) -> Text ! Text {
     if abi.abi_version(ctx.token, mut api) != 0 { fail Text.plain("API unavailable.") }
     let major = api >> 16
     let minor = api & 65535
-    return Text.plain("Aragonite 0.4.0 / Calcite API {major}.{minor}")
+    return Text.plain("Aragonite 0.5.0 / Calcite API {major}.{minor}")
+}
+
+@command("worlds target", aliases: "mv target,mvtarget", requires: "worlds.create", help: "Preview a provider pin for a new dimension. No files are changed.")
+pub fn generator_target(ctx: GlobalCtx, name: String, provider: String) -> Text ! Text {
+    if not valid(name) or not valid(provider) { fail Text.plain("Invalid name or provider ID.") }
+    if let ok(_) = resolve(try Catalog.of(ctx), name) { fail Text.plain("Name or alias in use. Do not retarget existing terrain.") }
+    return Text.plain("Preview only. The provider must claim worlds:{name} at startup. Merge into plugins/overrides.toml before creation:\n[worldgen]\n\"worlds:{name}\" = \"{provider}\"")
 }
 
 @command("worlds generators", aliases: "mv generators,mvgenerators", requires: "worlds.list", help: "List built-in noise presets.")
